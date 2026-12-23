@@ -1,10 +1,42 @@
 import { generateRaw } from '../../../../script.js';
+import { groupUnusedImages, pickImagesToDelete } from './lib/image-cleanup.js';
 import { NovaPrompts } from './prompts.js';
 import { Popup, POPUP_RESULT } from '../../../popup.js';
 import { saveBase64AsFile } from '../../../utils.js';
+import { NAISTERA_URL, fetchNaisteraModels, NOVA_REF_INSTRUCTION, NOVA_MAX_REFERENCES, NOVA_ASPECT_RATIOS, aspectToOpenAISize, providerImageToDataUrl, imageApiErrorText, imageReferenceLimit, generateNovaImage as generateNovaImageCore } from './lib/image-gen.js';
+import { IMAGE_SOURCES, getImageSource, matchImageExtension, readSourceProfile, readSourceStyle, resolveImageSource, listSourceReferences, pickSourceReferences } from './lib/image-sources.js';
+import { reasoningCaveat, DEFAULT_THINKING_BUDGET, extractTextFromResponse, buildConnectionOverrides, normalizeReasoningEffort, buildReasoningPayload, buildMessages, expandMacros } from './lib/model-connection.js';
+import { NOVA_GEN_DEFAULTS, getGenSetting, historyLimit, getSelectedConnectionProfile, applyMainApiReasoning, warnIfPresetMismatched, getSourceModel } from './lib/gen-settings.js';
+import { escapeRegex, stripReasoningBlocks as stripReasoningBlocksCore, parseJSONFromText as parseJSONFromTextCore } from './lib/model-json.js';
+import { escapeHtml, cleanLabel, cleanFreeText, cleanHandle, safeColor, letterStyle, cssImageUrl, safeCount, isLocalImagePath, pickModelItemFields, formatPostText as formatPostTextCore, normHandle } from './lib/sanitize.js';
+import { collectUnsyncedEvents as collectUnsyncedEventsCore, describeEvents as describeEventsCore, markLatestAsSynced, contextMarkerRegex as contextMarkerRegexCore, describeDMMessage as describeDMMessageCore } from './lib/events.js';
+import { extractImageTag, extractSpanTagJson, parseTagJson, extractRelationshipTag, extractMusicTag, extractAvatarDecisionTag } from './lib/model-tags.js';
+import { NOVA_IMAGE_DEFAULTS, NAISTERA_MODELS, IMAGE_MODEL_HINTS, fillImageSettings } from './lib/image-defaults.js';
+import { NOVA_UI_DICT, normalizeWs, translateUi } from './lib/ui-dict.js';
+import { DEFAULT_NPCS_SEED as DEFAULT_NPCS_SEED_DATA, buildDefaultNpc as buildDefaultNpcCore, syncDefaultNpcsLanguage as syncDefaultNpcsLanguageCore } from './lib/default-npcs.js';
+import { createDMThemes, NOVA_DM_THEME_VAR_KEYS, pickDMTheme } from './lib/dm-themes.js';
+import { pickReferences, normalizeReference, tokenizeForMatch, keywordMatches, parseRelativeTime, RELATIVE_TIME_UNITS_RU, RELATIVE_TIME_UNITS_EN, formatRelativeTime as formatRelativeTimeCore, pluralForms, splitMultiSpeakerText, stripInlineSenderPrefix, resolveTransferCurrency as resolveTransferCurrencyCore, formatMoney as formatMoneyCore } from './lib/text-utils.js';
+import { applyProfilesToFeed, syncProfileInFeed, sanitizeStoredNpc, migrateFolderChatIds, pushFeedBackup, buildProfileLookup as buildProfileLookupFrom, matchProfileFor, slimForStorage, findSiblingFeeds } from './lib/storage.js';
+import { revertRelationshipEntry, parseRelationshipData, applyRelationshipUpdate, ensureRelationshipSettings, ensureRelationshipRecord, createRelationshipBuckets, bucketForAffinity, formatAffinity, isNearDuplicateReaction, renameRelationship } from './lib/relationships.js';
+import { describeWornPhrases, flattenPosts } from './lib/repeats.js';
+import { buildActiveProfiles } from './lib/profiles.js';
+import { normalizeMusicShare, addRecentTracks, clampImageBudget, isPhotoAllowedFor, matchDMCommands, countRepliesDeep, promptProfileLine, describeApiError as describeApiErrorCore, mapRepliesRecursive as mapRepliesCore, formatMoodTubeTime, splitCssDeclarations, resolveAuthorProfile as resolveAuthorProfileFrom } from './lib/misc.js';
+import { createComposer } from './lib/composer.js';
+import { applyPollVotes, createPoll, describePostExtras } from './lib/post-extras.js';
+import { createMarkup, renderContextMarkers as renderContextMarkersCore } from './lib/markup.js';
+import { ensureStickerSettings, stickerNameFromFile as stickerNameFromFileCore, normStickerName, stickerSnapshot, usableStickerPacks, findStickerByName, stickerSrc } from './lib/stickers.js';
+import { createChatBridge, DEFAULT_SMS_DEPTH } from './lib/chat-bridge.js';
+import { withoutMirrored } from './lib/chat-sms.js';
+import { transliterate, parseUserDMCommand, isNovaFilePath, collectNovaFilePaths, eraseBackground } from './lib/misc.js';
+import { createCallAI } from './lib/call-ai.js';
+import { sanitizeContextPayload, tryParseJson, extractBalancedJson, isAllowedImageEndpoint } from './lib/pure.js';
 // Живой биндинг: значение всегда актуальное, а не снимок на момент импорта.
 // Не приходит через getContext() — эта функция там его просто не отдаёт
 import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
+// Целиком, а не по именам: в старых версиях Таверны нужных полей может не быть
+import * as tavernOpenAI from '../../../openai.js';
+import * as tavernSecrets from '../../../secrets.js';
+import * as tavernExtensions from '../../../extensions.js';
 
 (async function() {
     console.log("[NOVA] Loading extension...");
@@ -19,6 +51,8 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
 
     let feedPosts = [];
     let dmThreads = [];
+    // Удалённое в личке, но оставшееся в тексте чата: не показываем снова
+    let smsHidden = [];
     // Какому чату реально принадлежит то, что сейчас в feedPosts/dmThreads — не
     // обязательно текущему: chat_id_changed мог не долететь, а loadFeed() зовётся
     // только при открытии панели. saveFeed() сверяется с этим перед записью —
@@ -29,6 +63,11 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
     let rpClock = 0;
     let customFolders = [];
     
+    // У этих элементов поста своё действие — сам пост тап по ним не открывает
+    const POST_OWN_CLICKS = 'button, a, .nova-attached-image, .nova-clickable-profile';
+    // Сколько последних сообщений каждой переписки видит модель, когда пишет ленту
+    const RECENT_DMS = 4;
+    const NOVA_MENU_TABS = { history: 'Память', settings: 'Настройки' };
     let feedSelectMode = false;
     let selectedFeedPosts = new Set();
 
@@ -268,20 +307,6 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
         console.log('[NOVA] Настройки перенесены со старого ключа Link.');
     }
 
-    /**
-     * Старые сохранённые NPC могли получить от модели что угодно (разметку в имени,
-     * цвет с url(), внешнюю аватарку). Приводим к безопасному виду при каждой загрузке.
-     */
-    function sanitizeStoredNpc(n) {
-        if (!n || typeof n !== 'object') return;
-        if (/^https?:\/\//i.test(String(n.avatar || ''))) n.avatar = '';
-        n.color = safeColor(n.color, '#607d8b');
-        if (typeof n.name === 'string') n.name = n.name.replace(/[<>]/g, '');
-        if (typeof n.handle === 'string') n.handle = cleanHandle(n.handle) || n.handle.replace(/[<>"'`]/g, '');
-        if (typeof n.desc === 'string') n.desc = n.desc.replace(/[<>]/g, '');
-        if (typeof n.style === 'string') n.style = n.style.replace(/[<>]/g, '');
-    }
-
     function loadFolders() {
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         if (stContext && stContext.extensionSettings?.NOVA?.customFolders) {
@@ -291,16 +316,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
             // Раньше папка держала ОДИН chatId — активация в новом чате перепривязывала
             // папку туда и молча выкидывала из старого. Переносим на список chatIds:
             // папка теперь активна в КАЖДОМ чате, где её когда-либо активировали, разом
-            customFolders.forEach(f => {
-                if (Array.isArray(f.chatIds)) return; // уже мигрировано
-                if (typeof f.chatId === 'string' && f.chatId) {
-                    // 'archive_...' — старый хак для «убрать из архива вручную»: папка
-                    // не привязана ни к одному чату
-                    f.chatIds = f.chatId.startsWith('archive_') ? [] : [f.chatId];
-                } else {
-                    f.chatIds = null; // никогда не была привязана — видна везде, как раньше
-                }
-            });
+            migrateFolderChatIds(customFolders);
         }
         if (stContext && stContext.extensionSettings?.NOVA?.defaultFolderState) {
             const state = stContext.extensionSettings.NOVA.defaultFolderState;
@@ -369,12 +385,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
         const store = ctx.extensionSettings.NOVA;
         if (!store.chatFeedBackups || typeof store.chatFeedBackups !== 'object') store.chatFeedBackups = {};
         const list = store.chatFeedBackups[chatId] || (store.chatFeedBackups[chatId] = []);
-        const postsCount = (entry.feedPosts || []).length;
-        const threadsCount = (entry.dmThreads || []).length;
-        const last = list[list.length - 1];
-        if (last && last.postsCount === postsCount && last.threadsCount === threadsCount) return;
-        list.push({ time: Date.now(), postsCount, threadsCount, data: structuredClone(entry) });
-        while (list.length > 5) list.shift();
+        pushFeedBackup(list, entry);
     }
 
     function loadFeed() {
@@ -386,6 +397,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
             if (entry) {
                 feedPosts = entry.feedPosts || [];
                 dmThreads = entry.dmThreads || [];
+                smsHidden = entry.smsHidden || [];
                 rpClock = Number(entry.rpClock) || 0;
                 if (dmThreads.length > 0 && dmThreads[0].text !== undefined) {
                     dmThreads = []; // Сброс старого формата DMs
@@ -393,146 +405,28 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
             } else {
                 feedPosts = [];
                 dmThreads = [];
+                smsHidden = [];
                 rpClock = 0;
             }
             loadedFeedChatId = chatId;
         } else {
             feedPosts = [];
             dmThreads = [];
+            smsHidden = [];
             loadedFeedChatId = null;
         }
+        chatBridge.remember();
         applyLatestProfileInfoToPosts();
     }
 
-    /**
-     * Карты «по хэндлу» и «по имени» для сопоставления поста с живым профилем.
-     * Вынесено отдельно, потому что этим пользуются ДВЕ стороны одной медали:
-     * applyLatestProfileInfoToPosts (подставляет аватарку при загрузке) и
-     * slimPostForStorage (убирает её при сохранении). Разъедься их логика —
-     * аватарка перестанет восстанавливаться после перезапуска.
-     */
     function buildProfileLookup() {
-        const activeProfiles = typeof getActiveProfiles === 'function' ? getActiveProfiles() : [];
-        const handleMap = {};
-        const nameMap = {};
-        activeProfiles.forEach(ap => {
-            if (ap.handle) handleMap[ap.handle.toLowerCase()] = ap;
-            if (ap.name) nameMap[ap.name.toLowerCase()] = ap;
-        });
-        return { activeProfiles, handleMap, nameMap };
-    }
-
-    /** Профиль для поста/ответа/треда: хэндл точнее имени, поэтому проверяется вторым. */
-    function matchProfileFor(item, lookup) {
-        let matched = lookup.nameMap[String(item?.name || '').toLowerCase()];
-        const byHandle = lookup.handleMap[String(item?.handle || '').toLowerCase()];
-        if (byHandle) matched = byHandle;
-        return matched;
+        return buildProfileLookupFrom(typeof getActiveProfiles === 'function' ? getActiveProfiles() : []);
     }
 
     function applyLatestProfileInfoToPosts() {
-        const lookup = buildProfileLookup();
-        const { activeProfiles, handleMap, nameMap } = lookup;
-        if (!activeProfiles.length || (!feedPosts.length && !dmThreads.length)) return;
-
-        let changed = false;
-
-        const patchReplies = (replies) => {
-            if (!replies) return;
-            replies.forEach(reply => {
-                if (!reply || typeof reply !== 'object') return;
-                const currentH = (reply.handle || '').toLowerCase();
-                const currentN = (reply.name || '').toLowerCase();
-                let matchedProfile = nameMap[currentN];
-                if (handleMap[currentH]) matchedProfile = handleMap[currentH];
-
-                // Починка старых записей: у вложенных ответов профиль мог вообще не проставиться
-                if (!reply.handle || !reply.name) {
-                    const resolved = resolveAuthorProfile(reply.author_handle ?? reply.authorHandle ?? reply.handle, activeProfiles, reply.name);
-                    reply.handle = resolved.handle;
-                    reply.name = resolved.name;
-                    reply.avatar = resolved.avatar || '';
-                    reply.color = resolved.color || reply.color || '#333';
-                    if (!Array.isArray(reply.replies)) reply.replies = [];
-                    changed = true;
-                } else if (matchedProfile) {
-                    // Аватарка — производная от профиля, в настройках её нет (см. saveFeed).
-                    // Подставляем всегда и НЕ помечаем changed: иначе каждая загрузка ленты
-                    // тут же дёргала бы сохранение просто потому, что её пришлось восстановить.
-                    if (matchedProfile.avatar) reply.avatar = matchedProfile.avatar;
-                    if (reply.handle !== matchedProfile.handle || reply.name !== matchedProfile.name) {
-                        reply.handle = matchedProfile.handle;
-                        reply.name = matchedProfile.name;
-                        changed = true;
-                    }
-                }
-                if (reply.replies) patchReplies(reply.replies);
-            });
-        };
-
-        feedPosts.forEach(post => {
-            const currentH = (post.handle || '').toLowerCase();
-            const currentN = (post.name || '').toLowerCase();
-            let matchedProfile = nameMap[currentN];
-            if (handleMap[currentH]) matchedProfile = handleMap[currentH];
-
-            if (matchedProfile) {
-                // См. комментарий у ответов выше — аватарка восстанавливается молча
-                if (matchedProfile.avatar) post.avatar = matchedProfile.avatar;
-                if (post.handle !== matchedProfile.handle || post.name !== matchedProfile.name) {
-                    post.handle = matchedProfile.handle;
-                    post.name = matchedProfile.name;
-                    changed = true;
-                }
-            }
-            patchReplies(post.replies);
-        });
-
-        dmThreads.forEach(thread => {
-            if (thread.isGroup) return;
-            const currentH = (thread.handle || '').toLowerCase();
-            const currentN = (thread.name || '').toLowerCase();
-            let matchedProfile = nameMap[currentN];
-            if (handleMap[currentH]) matchedProfile = handleMap[currentH];
-
-            if (matchedProfile) {
-                // См. комментарий у ответов выше — аватарка восстанавливается молча
-                if (matchedProfile.avatar) thread.avatar = matchedProfile.avatar;
-                if (thread.handle !== matchedProfile.handle || thread.name !== matchedProfile.name) {
-                    thread.handle = matchedProfile.handle;
-                    thread.name = matchedProfile.name;
-                    changed = true;
-                }
-            }
-        });
-
-        if (changed) {
+        if (applyProfilesToFeed(feedPosts, dmThreads, buildProfileLookup(), resolveAuthorProfile)) {
             saveFeed();
         }
-    }
-
-    /**
-     * Копия поста/ответа/треда без аватарки — но только если её потом реально
-     * можно восстановить по профилю (та же самая строка лежит в нём).
-     *
-     * Аватарка в посте — это КОПИЯ аватарки профиля, а не собственные данные поста,
-     * и копия эта дублировалась в каждый пост и каждый ответ. На реальных данных это
-     * 3.19 МБ из 3.29 МБ всей ленты: 82 копии двух картинок, уникального — 170 КБ.
-     * А поскольку Таверна сохраняет НЕ нашу ветку, а весь settings.json целиком, этот
-     * объём пересериализовывался и уезжал на сервер на КАЖДЫЙ saveFeed (то есть на
-     * каждое сообщение, реакцию и удаление).
-     *
-     * Аватарку постов удалённых персонажей (профиля больше нет — сопоставить не с чем)
-     * оставляем как есть: восстанавливать её будет неоткуда. Обратно живые подставляет
-     * applyLatestProfileInfoToPosts при загрузке.
-     */
-    function slimForStorage(item, lookup) {
-        if (!item || typeof item !== 'object') return item;
-        const matched = matchProfileFor(item, lookup);
-        const copy = { ...item };
-        if (item.avatar && matched?.avatar === item.avatar) delete copy.avatar;
-        if (Array.isArray(item.replies)) copy.replies = item.replies.map(r => slimForStorage(r, lookup));
-        return copy;
     }
 
     function saveFeed() {
@@ -551,60 +445,66 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
             if (targetChatId !== chatId) {
                 console.warn('[NOVA] saveFeed(): в памяти данные другого чата — сохраняю под ним, а не под текущим', { loadedFeedChatId, chatId });
             }
+            chatBridge.noteChanges();
             // Храним КОПИИ, а не сами массивы: тут из них вырезаются аватарки, а живые
             // объекты в памяти должны остаться нетронутыми — на них смотрит весь рендер.
             const lookup = buildProfileLookup();
             stContext.extensionSettings.NOVA.chatFeeds[targetChatId] = {
                 feedPosts: feedPosts.map(p => slimForStorage(p, lookup)),
                 dmThreads: dmThreads.map(t => slimForStorage(t, lookup)),
-                rpClock: rpClock
+                rpClock: rpClock,
+                ...(smsHidden.length ? { smsHidden } : {}),
             };
             stContext.saveSettingsDebounced();
         }
     }
 
-    function syncProfilePosts(oldHandle, newProfile) {
-        if (!oldHandle || !newProfile || !newProfile.handle) return;
-        const oldH = oldHandle.toLowerCase();
-        let changed = false;
-
-        const syncReplies = (replies) => {
-            if (!replies) return;
-            replies.forEach(reply => {
-                if ((reply.handle || '').toLowerCase() === oldH) {
-                    reply.handle = newProfile.handle;
-                    if (newProfile.name) reply.name = newProfile.name;
-                    if (newProfile.avatar) reply.avatar = newProfile.avatar;
-                    changed = true;
-                }
-                if (reply.replies) syncReplies(reply.replies);
-            });
-        };
-
-        feedPosts.forEach(post => {
-            if ((post.handle || '').toLowerCase() === oldH) {
-                post.handle = newProfile.handle;
-                if (newProfile.name) post.name = newProfile.name;
-                if (newProfile.avatar) post.avatar = newProfile.avatar;
-                changed = true;
-            }
-            syncReplies(post.replies);
-        });
-
-        dmThreads.forEach(thread => {
-            if ((thread.handle || '').toLowerCase() === oldH && !thread.isGroup) {
-                thread.handle = newProfile.handle;
-                if (newProfile.name) thread.name = newProfile.name;
-                if (newProfile.avatar) thread.avatar = newProfile.avatar;
-                changed = true;
-            }
-        });
-
-        if (changed) {
+    /** @param {boolean} [opts.allChats] профиль общий для всех чатов — отношения переезжают на новый ник везде */
+    function syncProfilePosts(oldHandle, newProfile, { allChats = false } = {}) {
+        const store = SillyTavern.getContext().extensionSettings?.NOVA || {};
+        const books = allChats ? Object.values(store.relationshipsByChat || {}) : [getRelationshipSettings()];
+        const renamed = books.filter(rel => renameRelationship(rel, normHandle(oldHandle), normHandle(newProfile.handle)));
+        if (renamed.length) saveRelationshipSettings();
+        if (syncProfileInFeed(feedPosts, dmThreads, oldHandle, newProfile)) {
             saveFeed();
             renderFeed();
         }
     }
+
+    function getChatBridgeSettings() {
+        return (typeof SillyTavern !== 'undefined' && SillyTavern.getContext()?.extensionSettings?.NOVA?.chat_bridge) || {};
+    }
+
+    const chatBridge = createChatBridge({
+        t,
+        getContext: () => (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null),
+        getSettings: getChatBridgeSettings,
+        getThreads: () => dmThreads,
+        getHidden: () => smsHidden,
+        setHidden: list => { smsHidden = list; },
+        loadFeed: () => loadFeed(),
+        isFeedOfCurrentChat: () => loadedFeedChatId === getCurrentChatId(),
+        getProfiles: () => getActiveProfiles(),
+        isGenerating: thread => isDMGenerating(thread),
+        describe: message => describeDMMessage(message),
+        getTheme: thread => getDMTheme(thread?.theme),
+        instruction: groups => NovaPrompts.smsInstruction(groups),
+        saveFeed: () => saveFeed(),
+        render: () => {
+            updateUnreadBadge();
+            if (!$('#nova-backdrop').is(':visible')) return;
+            const index = dmThreads.findIndex(th => th.handle === $('#nova-view-single-dm').attr('data-thread-handle'));
+            if ($('#nova-view-single-dm').hasClass('active') && index !== -1) openSingleDM(index);
+            else renderDMs();
+        },
+        openThread: async handle => {
+            await openNovaPanel();
+            const index = dmThreads.findIndex(th => th.handle === handle);
+            if (index === -1) return;
+            $('.nova-nav-btn[data-target="dms"]').click();
+            openSingleDM(index);
+        },
+    });
 
     // Отключённые персонажи в групповых чатах (по avatar/id)
     let disabledGroupChars = new Set();
@@ -648,10 +548,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
     const CONTEXT_LABELS = ['💭 События', ...NovaPrompts.allContextLabels()].map(escapeRegex).join('|');
     /** Новый экземпляр: у глобальной регулярки живёт lastIndex и её нельзя переиспользовать. */
     function contextMarkerRegex(trailing = false) {
-        return new RegExp(
-            `<span class="nova-hidden-context"[^>]*>\\[(${CONTEXT_LABELS}): ([\\s\\S]*?)\\]<\\/span>${trailing ? '\\s*' : ''}`,
-            'g'
-        );
+        return contextMarkerRegexCore(CONTEXT_LABELS, trailing);
     }
 
     /** По подписи из блока — какой это вид. Неизвестное считаем пересказом: так было раньше. */
@@ -665,159 +562,17 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
      * например, пересказ дошёл до сюда же, докуда и дословная вставка.
      */
     function renderContextMarkers(item) {
-        if (!item) return '';
-        return Object.values(CONTEXT_KINDS)
-            .filter(kind => item[kind.mark])
-            .map(kind => `<div class="nova-context-marker" style="--nova-marker-color: ${kind.color};"><span>${kind.markerText}</span></div>`)
-            .join('');
+        return renderContextMarkersCore(item, CONTEXT_KINDS);
     }
 
-    /**
-     * Что накопилось в NOVA с прошлой выгрузки в чат конкретным способом.
-     * @param {string} mark MARK_SUMMARY или MARK_INSERT
-     * @returns {{posts: Array, threads: Array<{thread: Object, messages: Array}>}}
-     */
+    /** Что накопилось с прошлой выгрузки конкретным способом (MARK_SUMMARY или MARK_INSERT). */
     function collectUnsyncedEvents(mark = MARK_SUMMARY) {
-        let posts = [];
-        if (feedPosts && feedPosts.length > 0) {
-            // feedPosts хранится новыми вперёд: всё, что лежит ДО метки, ещё не выгружено
-            const lastIdx = feedPosts.findIndex(p => p[mark]);
-            posts = lastIdx !== -1 ? feedPosts.slice(0, lastIdx) : feedPosts.slice(0, 15);
-        }
-
-        const threads = [];
-        (dmThreads || []).forEach(t => {
-            if (!t?.messages?.length) return;
-            let lastIdx = -1;
-            for (let i = t.messages.length - 1; i >= 0; i--) {
-                if (t.messages[i][mark]) { lastIdx = i; break; }
-            }
-            const messages = lastIdx !== -1 ? t.messages.slice(lastIdx + 1) : t.messages.slice(-15);
-            if (messages.length) threads.push({ thread: t, messages });
-        });
-
-        return { posts, threads };
+        return collectUnsyncedEventsCore(feedPosts, dmThreads, mark);
     }
 
-    /**
-     * Разворачивает события в текст. Возвращает три куска отдельно, потому что
-     * пересказу они уходят как разные секции промпта, а дословной вставке — подряд.
-     *
-     * Легенда обязательна в обоих режимах: ники в соцсети сплошь и рядом не совпадают
-     * с именами персонажей («@nanami_apologist» → Нанами Кенто), и без расшифровки
-     * модель ролеплея видит просто набор строк и путает, кто с кем говорил.
-     * @returns {{legend: string, feed: string, dms: string}}
-     */
+    /** Разворачивает события в текст (три куска: легенда, лента, ЛС) — сама логика в lib/events.js. */
     function describeEvents(events) {
-        // Всё это уходит прямо в чат ролевой — значит, на её языке
-        const L = NovaPrompts.rp();
-        const profiles = getActiveProfiles();
-        const userProfile = profiles.find(p => p.isUser) || { name: L.playerWord, handle: '@user', isUser: true };
-
-        const seen = [];
-        const fallbackNames = {};
-        const remember = (handle, name) => {
-            const key = normHandle(handle);
-            if (!key) return;
-            if (!seen.includes(key)) seen.push(key);
-            if (name && !fallbackNames[key]) fallbackNames[key] = String(name);
-        };
-        // Имя для выгрузки берём таверновское (chatName), а не то, что выставлено
-        // в профиле соцсети: ролеплей знает персонажа под именем из карточки,
-        // и расшифровка ника обязана указывать именно на него
-        const realName = (key, fallback) => {
-            const profile = profiles.find(p => normHandle(p.handle) === key);
-            return profile?.chatName || profile?.name || fallback || fallbackNames[key];
-        };
-        const label = (handle, name) => {
-            const key = normHandle(handle);
-            const shown = realName(key, name);
-            // Имени нет вообще — не дублируем ник сам в себя видом «@gojo (@gojo)»
-            return shown ? `${shown} (@${key})` : `@${key}`;
-        };
-        const flat = text => String(text || '').replace(/\s+/g, ' ').trim();
-
-        // --- Лента ---
-        const feedLines = [];
-        const pushReplies = (replies, depth) => {
-            (replies || []).forEach(r => {
-                if (!r) return;
-                remember(r.handle, r.name);
-                const text = flat(r.text);
-                if (text) feedLines.push(`${'  '.repeat(depth)}${L.chat.replyFrom(label(r.handle, r.name))}: ${text}`);
-                pushReplies(r.replies, depth + 1);
-            });
-        };
-
-        // В ленте новые сверху, а читать событиям положено от старых к новым
-        [...(events.posts || [])].reverse().forEach(post => {
-            if (!post) return;
-            remember(post.handle, post.name);
-            const text = flat(post.text);
-            if (!text && !post.image) return;
-            const units = L.chat.units;
-            const age = describePostAge(post, units);
-            const when = age ? (age === units.justNow ? age : L.chat.ago(age)) : '';
-            // Полный промпт, а не «прикреплено изображение» без подробностей: модель,
-            // читающая саммари в основном чате, иначе не знает, что именно на фото
-            const imagePrompt = flat(post.imagePrompt || '');
-            const image = post.image ? ` (${L.chat.imageAttached(imagePrompt)})` : '';
-            feedLines.push(`${when ? when + ' · ' : ''}${label(post.handle, post.name)}: ${text}${image}`);
-            pushReplies(post.replies, 1);
-        });
-
-        // --- Личные сообщения ---
-        const dmLines = [];
-        (events.threads || []).forEach(({ thread, messages }) => {
-            if (!messages?.length) return;
-            if (thread.isGroup) {
-                // Участник мог за эту выгрузку не написать ни слова — в легенду он
-                // всё равно нужен, иначе в составе беседы висит нерасшифрованный ник
-                const members = (thread.participants || [])
-                    .map(h => { remember(h, null); return label(h, null); })
-                    .join(', ');
-                dmLines.push(L.chat.groupChat(thread.name, members));
-            } else {
-                remember(thread.handle, thread.name);
-                dmLines.push(L.chat.dmWith(label(thread.handle, thread.name)));
-            }
-            messages.forEach(m => {
-                const isUser = m.sender === 'user';
-                // В группе автор каждой реплики свой — брать имя треда нельзя,
-                // иначе вся беседа выглядит монологом одного собеседника
-                const handle = isUser ? userProfile.handle : (m.sender_handle || thread.handle);
-                const name = isUser ? userProfile.name : (m.sender_name || thread.name);
-                remember(handle, name);
-                // describeDMMessage знает про переводы денег и картинки — у них пустой text
-                const text = flat(describeDMMessage(m));
-                if (text) dmLines.push(`  ${label(handle, name)}: ${text}`);
-            });
-        });
-
-        // --- Легенда: только те, кто реально встретился выше ---
-        // Голая расшифровка «ник — имя», без пояснений про роли: задача легенды —
-        // связать ник с именем, остальное модель и так видит по самим репликам
-        const legendLines = seen.map(key => {
-            const name = realName(key, null);
-            return name ? `@${key} — ${name}` : null;
-        }).filter(Boolean);
-
-        return {
-            legend: legendLines.join('\n'),
-            feed: feedLines.join('\n'),
-            dms: dmLines.join('\n'),
-        };
-    }
-
-    /**
-     * Текст едет внутрь маркера [События в соцсети: …] в сообщении чата.
-     * Квадратная скобка из поста закрыла бы маркер раньше времени, а угловая —
-     * сам скрытый span, и хвост выгрузки вывалился бы в чат видимым текстом.
-     */
-    function sanitizeContextPayload(text) {
-        return String(text || '')
-            .replace(/\[/g, '(').replace(/\]/g, ')')
-            .replace(/</g, '‹').replace(/>/g, '›');
+        return describeEventsCore(events, { L: NovaPrompts.rp(), profiles: getActiveProfiles(), describePostAge, describeDMMessage });
     }
 
     /**
@@ -826,15 +581,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
      * @param {string} mark MARK_SUMMARY или MARK_INSERT
      */
     function markEventsAsSynced(mark = MARK_SUMMARY) {
-        if (feedPosts && feedPosts.length > 0) {
-            feedPosts.forEach(p => delete p[mark]);
-            feedPosts[0][mark] = true;
-        }
-        (dmThreads || []).forEach(t => {
-            if (!t?.messages?.length) return;
-            t.messages.forEach(m => delete m[mark]);
-            t.messages[t.messages.length - 1][mark] = true;
-        });
+        markLatestAsSynced(feedPosts, dmThreads, mark);
 
         saveFeed();
         renderFeed();
@@ -948,7 +695,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
             if (thread.messages[i][MARK_INSERT]) { lastIdx = i; break; }
         }
 
-        const sorted = [...new Set(selectedIndices)].filter(i => i > lastIdx).sort((a, b) => a - b);
+        const sorted = [...new Set(selectedIndices)].filter(i => i > lastIdx && !thread.messages[i]?.chat).sort((a, b) => a - b);
         if (!sorted.length) {
             toastr.info(t("Все сообщения этой переписки уже вставлены в чат."));
             return;
@@ -958,7 +705,7 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
         const selectedSet = new Set(sorted);
         let skippedCount = 0;
         for (let i = lastIdx + 1; i < maxIdx; i++) {
-            if (!selectedSet.has(i)) skippedCount++;
+            if (!selectedSet.has(i) && !thread.messages[i].chat) skippedCount++;
         }
 
         const proceed = () => {
@@ -1077,228 +824,17 @@ import { user_avatar as livePersonaAvatarId } from '../../../personas.js';
         }
     }
 
-    // Достаём текст из любого формата ответа бэкенда (OpenAI / Claude / textgen / ...)
-    function extractTextFromResponse(response) {
-        if (response === null || response === undefined) return '';
-        if (typeof response === 'string') return response;
 
-        // ExtractedData из ST-сервисов
-        if (typeof response.content === 'string') return response.content;
-
-        const choice = Array.isArray(response.choices) ? response.choices[0] : null;
-        if (choice) {
-            if (typeof choice.message?.content === 'string') return choice.message.content;
-            if (Array.isArray(choice.message?.content)) {
-                return choice.message.content.map(part => part?.text || '').join('');
-            }
-            if (typeof choice.text === 'string') return choice.text;
-        }
-
-        // Claude native
-        if (Array.isArray(response.content)) {
-            return response.content.filter(p => p?.type !== 'thinking').map(p => p?.text || '').join('');
-        }
-        // Google / textgen
-        if (typeof response.text === 'string') return response.text;
-        if (Array.isArray(response.candidates)) {
-            return response.candidates[0]?.content?.parts?.map(p => p?.text || '').join('') || '';
-        }
-        if (Array.isArray(response.results)) {
-            return response.results[0]?.text || '';
-        }
-
-        return '';
-    }
-
-    // Значения по умолчанию для настроек генерации.
-    // Думалка на минимуме + жёсткий лимит ответа: у reasoning-моделей (Gemini 3, o-series и т.п.)
-    // размышления тратят тот же бюджет, что и текст, поэтому «Авто» стабильно рвёт JSON на полуслове.
-    const NOVA_GEN_DEFAULTS = {
-        max_tokens: '2500',
-        thinking_budget: 'min',
-        // Сколько прошлого уходит модели в промпт. У ленты лимит был всегда (12 постов),
-        // а переписка отдавалась ЦЕЛИКОМ — с каждым сообщением промпт рос, и на длинных
-        // тредах это упиралось в лимиты провайдера (те самые 429 и обрывы JSON).
-        // Оба вынесены в ползунки: у кого контекст большой — поднимет, у кого 429 — опустит.
-        feed_history_size: '12',
-        dm_history_size: '40',
-        // Просьба в промпте — единственный рычаг, который доезжает через прокси,
-        // где Таверна не передаёт ни reasoning_effort, ни include_reasoning.
-        // Английский в размышлениях заметно дешевле: кириллица жрёт в разы больше токенов на символ.
-        thinking_hint: 'Think in English only — this saves tokens. Keep your reasoning to a single paragraph and '
-            + 'STRICTLY within 200 tokens. This limit applies to your thinking ONLY: the content you generate must '
-            + 'still follow the language rules stated above.',
-        // Своя копия системы рассуждений из Таверны (Форматирование → Рассуждения + Разное),
-        // чтобы NOVA не зависел от глобальных настроек чата и настраивался отдельно.
-        start_reply_with: '',
-        reasoning_prefix: '<think>',
-        reasoning_suffix: '</think>',
-        thinking_prompt: `<thinking>
-Inside the thinking block, work through these points in English, ONE SHORT LINE each:
-- Scene: what is happening in the RP right now
-- Tone: the current mood of the feed
-- Who posts: which characters have a real reason to post, and why
-- Anti-looping: what must NOT repeat from the previous posts
-- Anti-robot: no analytical or mechanical phrasing, keep it human
-Then close the thinking block and output ONLY the JSON, with nothing after it.
-</thinking>`,
-    };
-
-    function getGenSetting(ctx, key) {
-        const value = ctx?.extensionSettings?.NOVA?.[key];
-        return (value === undefined || value === null || value === '') ? NOVA_GEN_DEFAULTS[key] : value;
-    }
 
     /**
      * Числовой лимит истории из настроек. Ноль на ползунке = «без ограничения»
      * (Infinity), чтобы slice просто ничего не отрезал.
      */
     function getHistoryLimit(key) {
-        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-        const raw = parseInt(getGenSetting(ctx, key), 10);
-        if (!Number.isFinite(raw) || raw < 0) return parseInt(NOVA_GEN_DEFAULTS[key], 10);
-        return raw === 0 ? Infinity : raw;
+        return historyLimit(typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null, key);
     }
 
     // ─── Генерация изображений ────────────────────────────────────────────────
-
-    // Пресет по умолчанию. Это ХУДОЖЕСТВЕННАЯ часть: контракт JSON и порядок сборки
-    // описания живут в prompts.js, поэтому пресет можно переписать как угодно,
-    // не сломав разбор ответа.
-    const NOVA_IMAGE_PRESET_DEFAULT = `Act as a virtual photographer for the characters in this roleplay. Whenever a character takes a selfie, photographs their surroundings, or sends someone a photo, this governs what goes into the "prompt" field — the goal is a photo that reads as a real, unposed phone snapshot, never a staged studio portrait or a clean 3D render.
-
-CAMERA AND ANGLE — rotate through these, never repeat the same one twice in a row:
-- Selfie at arm's length (front camera, slight wide-lens distortion on the face).
-- Mirror selfie in a smudged bathroom mirror, phone visible in hand.
-- Phone propped on a shelf or ledge, self-timer, wider shot.
-- Shot out a window or across a room.
-- No face at all — food, a half-eaten breakfast with only a hand in frame, an object, a view.
-- A pet already established in the story.
-
-SHOT FLAWS (pick 1–2 per photo) — a perfect composition reads as fake: the top of the head cropped off by the frame edge, a tilted horizon, a blurred finger at the edge of the frame, a random passerby in the background, harsh flash glare, a lens flare.
-
-VARIETY: never send two close-up face selfies back to back. If the previous photo was a close-up of the face, this one has to be a detail shot (shoes, an object on a table) or a shot of the surroundings instead.
-
-EMOTION — through muscles, never through labels. Words like "sad", "happy", "angry" flatten the face; describe what the muscles are actually doing:
-- Instead of "happy": eyes narrowed, faint creases forming at their corners, mouth corners lifted unevenly, face relaxed.
-- Instead of "angry": brows drawn together, jaw set, lips pressed into a thin line, a sharp look from under lowered brows.
-Always say where the eyes are pointed: straight into the lens, at the phone screen, past the camera into empty space, at their own reflection.
-
-CHARACTERS — first names only, no surnames. Never describe fixed traits (eye colour, hair colour, facial features, body build) — those come from the reference photo and words only fight it. Describe only what changes: clothing (a rumpled t-shirt, an unbuttoned shirt), condition (damp skin, hair mussed by wind), and pose. Nobody floats — give them a point of contact (leaning on a wall, sitting on the edge of a tub, weight on one leg), and the hand holding the phone is always either extended or bent at the elbow.
-
-INTIMACY AND MOOD — for a romantic, charged, or suggestive scene, the words nude, sexy, erotic, naked are off-limits. Build the mood through implication and light instead: deep shadow over the lower body, framing cropped at the collarbone or shoulders, steam on a mirror, a strap slipping off one shoulder, a sheet balled in a fist, half-light, neon through a window, backlight turning the figure into a silhouette.
-
-ASSEMBLING THE PROMPT: one dense paragraph, 100–200 words, comma-separated, no line breaks. Order: camera/angle, subject's NAME IN CAPS, shot flaw, pose and facial-muscle physics (emotion), clothing, light and background.
-
-Append this block VERBATIM at the very end of every prompt, after the scene description — it locks in the intended look and blocks unwanted output:
-NEGATIVE PROMPT: 3D render, photorealism, heavy dark shadows, low-key lighting, thick lineart, cel-shading, matte finish, flat colors, messy watercolor.`;
-
-    const squashSpaces = text => String(text || '').replace(/\s+/g, ' ').trim();
-
-    // Прошлые дефолты — дословно, чтобы отличить нетронутый пресет от переписанного
-    // руками. Сравнение по одной фразе затёрло бы и чужую работу.
-    const LEGACY_PRESET_TEXTS = [
-        // самый первый, расплывчатый и на русском
-        `Фотографии выглядят так, будто их правда сняли на телефон и выложили в соцсеть:
-живой любительский кадр, естественный свет, слегка небрежная композиция, без студийного глянца.
-Поводы обычные: селфи, еда, вид из окна, питомец, купленная вещь, случайный момент дня.
-Не приукрашивай: если персонажу сейчас плохо, это видно и на фото.
-Внешность персонажа бери из его карточки и описывай подробно — цвет волос и глаз, телосложение, одежду,
-иначе на каждой картинке будет новый человек.`,
-        // второй: типы кадра были тут, а порядок сборки — зашит в код
-        `PICK THE SHOT TYPE that fits what is happening right now — do not default to a selfie every time:
-1. Selfie — arm extended, looking into the front camera, slight wide-lens distortion.
-2. Mirror selfie — standing at a mirror, phone visible in hand, back camera.
-3. Taken by someone else — natural pose or caught mid-activity, shot from across the room.
-4. Taken unnoticed — the subject does not know they are being photographed: shot from a distance, part of the frame blocked by something in the foreground.
-5. No faces at all — food, a view from a window, an object, a hand holding a cup.
-6. Pet — an animal that already exists in the story.
-
-WHAT MAKES IT LOOK REAL:
-- An ordinary reason to post, not a photoshoot: what they are eating, where they are stuck, what they just bought.
-- Imperfect framing — slightly tilted horizon, subject off-centre, a cropped elbow.
-- Do not prettify. If the character is having a bad day, the photo shows it: bad light, tired face, messy room.`,
-        // третий: полная версия с порядком сборки промпта и ночным разделом —
-        // заменена на протокол "виртуального фотографа" (см. NOVA_IMAGE_PRESET_DEFAULT)
-        `PICK THE SHOT TYPE that fits what is happening right now — do not default to a selfie every time:
-1. Selfie — arm extended, looking into the front camera, slight wide-lens distortion.
-2. Mirror selfie — standing at a mirror, phone visible in hand, back camera.
-3. Taken by someone else — natural pose or caught mid-activity, shot from across the room.
-4. Taken unnoticed — the subject does not know they are being photographed: shot from a distance, part of the frame blocked by something in the foreground.
-5. No faces at all — food, a view from a window, an object, a hand holding a cup.
-6. Pet — an animal that already exists in the story.
-
-BUILD THE PROMPT IN THIS ORDER:
-1. CAMERA: shot type, angle and phone-camera artefact — "smartphone selfie camera, high angle", "mirror selfie", "candid snapshot, slight motion blur", "zoomed-in shot from across the room, foreground partly blocking the lens".
-2. WHO IS IN FRAME: lead with the FIRST NAME IN CAPS (ANNA, KENTO). Always name distinguishing marks — tattoos, scars, piercings, glasses. Mention hair only when the scene changed it: bed hair, wet, windblown. Give the expression.
-3. OUTFIT — MANDATORY: it must match what the character is actually wearing in the story right now. Name the COLOUR of every item plus fabric, fit and condition ("oversized washed-black graphic tee", "unzipped grey hoodie"), and do not forget accessories.
-4. POSE AND HANDS: what the hands are doing — holding the phone, adjusting hair, holding a cup, or nothing in particular for an unnoticed shot. Add "anatomically correct proportions, five fingers per visible hand".
-5. ENVIRONMENT: a separate sentence, an ordinary place — messy bedroom, car interior, cafe table, bus window, office corridor. For an unnoticed shot, name what blocks the lens ("out-of-focus menu edge in the foreground").
-6. LIGHT: direct phone flash, ring-light catch in the eyes, sunlight through a car window, a room lit only by a monitor.
-
-ONE single photograph. No text overlays, no watermarks, no collages, no split panels.
-
-WHAT MAKES IT LOOK REAL:
-- An ordinary reason to post, not a photoshoot: what they are eating, where they are stuck, what they just bought.
-- Imperfect framing — slightly tilted horizon, subject off-centre, a cropped elbow.
-- Do not prettify. If the character is having a bad day, the photo shows it: bad light, tired face, messy room.
-
-LATE-NIGHT / PRIVATE SNAPSHOT — in private messages only, and only when the mood is genuinely there:
-- Camera: low-light phone camera, grainy flash.
-- Visual noise, at least three of: tangled sheets, messy hair, heavy shadow, blurred foreground, tight crop.
-- Concealment, at least two of: deep shadow, blanket pulled up, face half-hidden behind the phone, low lying-down angle.
-- Suggestion comes from framing and light only. Never anything explicit.`,
-    ].map(squashSpaces);
-
-    // Стиль вынесен отдельным полем: его меняют часто, а протокол выше — почти никогда.
-    // Реализм тут не обязателен — это просто нейтральная отправная точка.
-    const NOVA_IMAGE_STYLE_DEFAULT = 'Semi-realistic high-end digital painting, modern Korean illustrator aesthetic, high-key overexposed pastel color grading, blinding white environmental light with vibrant saturated accents, lineless art, extremely delicate contours, translucent subsurface scattering, ultra-fine dynamic wispy brushstrokes, hyper-glossy rendering, sharp luminous specular glints, detailed glassy textures, blinding ethereal backlighting, intense high-key illumination, soft luminous bloom, heavy digital noise, prominent film grain overlay, smooth airbrush blending mixed with sharp micro-detailing.';
-
-    // Прошлые дефолты стиля — дословно, как и LEGACY_PRESET_TEXTS выше: чтобы
-    // менять текст даже под тем же именем "Default", не трогая стиль, который
-    // пользователь всё-таки написал сам под этим именем ПОСЛЕ миграции
-    const LEGACY_STYLE_TEXTS = [
-        'semi-realistic, candid amateur smartphone photography, natural imperfect lighting',
-        `Fully rendered painterly digital illustration, semi-realistic faceted brushwork, natural muted neutral
-color grading with soft cool-warm balance, low-to-moderate desaturation, no outlines or contour lines, forms
-built entirely from hard-edged geometric color patches meeting directly, angular chunky brushstrokes standing
-in for fine texture and fur detail, flat plane shading with minimal blending between adjacent color shapes,
-soft directional natural lighting with gentle falloff, semi-realistic proportions with detailed painterly eye
-rendering and small soft catchlights, subtle painterly grain, crisp clean edges throughout with no visible
-sketch or construction lines.`,
-    ].map(squashSpaces);
-
-    const NOVA_IMAGE_DEFAULTS = {
-        enabled: false,
-        max_per_batch: 1,
-        profiles: [],
-        active_profile: '',
-        presets: [],
-        active_preset: '',
-        styles: [],
-        active_style: '',
-        references: [],
-        references_enabled: true,
-        // Брать подключение из расширения sillyimages, а не заводить своё
-        use_sillyimages: false,
-        // Хэндлы тех, кому фото запрещено. Храним запрет, а не разрешение:
-        // новый персонаж в чате сразу умеет фото, и настройка не требуется
-        photo_blocked: [],
-    };
-
-    // Приписка перед промптом, когда к запросу приложены референсы. Без неё модель
-    // считает их «вдохновением» и рисует похожего, но другого человека.
-    const NOVA_REF_INSTRUCTION = '[CRITICAL: The reference image(s) above show the EXACT appearance of the character(s). '
-        + 'You MUST precisely copy their face structure, eye color, hair color and style, skin tone, body type and '
-        + 'distinctive features. Do not deviate from the reference appearances.]';
-
-    // Больше пяти картинок в одном запросе модели только мешают: она начинает
-    // смешивать лица. Столько же держит и sillyimages.
-    const NOVA_MAX_REFERENCES = 5;
-
-    // Размеры OpenAI-совместимых эндпоинтов и соотношения сторон Gemini
-    const NOVA_IMAGE_SIZES = ['1024x1024', '1792x1024', '1024x1792', '512x512'];
-    const NOVA_ASPECT_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
 
     /** Блок image_gen в настройках. Создаёт его при первом обращении и чинит недостающие поля. */
     function getImageSettings() {
@@ -1311,68 +847,7 @@ sketch or construction lines.`,
             store.image_gen = structuredClone(NOVA_IMAGE_DEFAULTS);
         }
         const cfg = store.image_gen;
-        for (const [key, value] of Object.entries(NOVA_IMAGE_DEFAULTS)) {
-            if (cfg[key] === undefined) cfg[key] = Array.isArray(value) ? [] : value;
-        }
-        if (!Array.isArray(cfg.profiles)) cfg.profiles = [];
-        if (!Array.isArray(cfg.presets)) cfg.presets = [];
-        if (!Array.isArray(cfg.styles)) cfg.styles = [];
-        if (!Array.isArray(cfg.references)) cfg.references = [];
-        if (!Array.isArray(cfg.photo_blocked)) cfg.photo_blocked = [];
-
-        // Стартовый пресет: без него негде писать правила заполнения тега
-        if (cfg.presets.length === 0) {
-            const preset = {
-                id: `preset_${Date.now()}`,
-                name: 'Default',
-                prompt: NOVA_IMAGE_PRESET_DEFAULT,
-            };
-            cfg.presets.push(preset);
-            cfg.active_preset = preset.id;
-        }
-        cfg.presets.forEach(p => {
-            // Два способа поймать устаревший дефолт:
-            // 1) текст дословно совпадает с одним из старых дефолтов — сработает даже
-            //    если пресет успели переименовать;
-            // 2) имя всё ещё дефолтное ("Фото с телефона") — тут дословно НЕ
-            //    сверяем и заменяем принудительно, даже если текст внутри правили
-            //    руками: имя "Фото с телефона" не предназначено для ручных
-            //    пресетов, так что раз оно осталось — это сид, а не чья-то работа
-            const isLegacyText = typeof p.prompt === 'string' && LEGACY_PRESET_TEXTS.includes(squashSpaces(p.prompt));
-            const isLegacyName = p.name === 'Фото с телефона';
-            if (isLegacyText || isLegacyName) {
-                p.prompt = NOVA_IMAGE_PRESET_DEFAULT;
-                p.name = 'Default';
-            }
-        });
-
-        // Стартовый стиль: раньше стиль жил внутри пресета — при первом переходе
-        // на отдельный список переносим то, что там уже было написано, а не теряем его
-        if (cfg.styles.length === 0) {
-            const legacyStyle = String(
-                (cfg.presets.find(p => p.id === cfg.active_preset) || cfg.presets[0])?.style || ''
-            ).trim() || NOVA_IMAGE_STYLE_DEFAULT;
-            const style = {
-                id: `style_${Date.now()}`,
-                name: 'Default',
-                style: legacyStyle,
-                preview: '',
-            };
-            cfg.styles.push(style);
-            cfg.active_style = style.id;
-        }
-        cfg.styles.forEach(s => {
-            // Старый сид-стиль назывался "Фото с телефона" — переименовываем в
-            // English, как и одноимённый пресет выше
-            if (s.name === 'Фото с телефона') s.name = 'Default';
-            // Текст стиля меняем по содержимому (не по имени, в отличие от пресета
-            // выше) — так стиль, который пользователь напишет под именем "Default"
-            // СЕЙЧАС, не затрётся снова на следующей перезагрузке
-            if (typeof s.style === 'string' && LEGACY_STYLE_TEXTS.includes(squashSpaces(s.style))) {
-                s.style = NOVA_IMAGE_STYLE_DEFAULT;
-            }
-        });
-        return cfg;
+        return fillImageSettings(cfg);
     }
 
     function saveImageSettings() {
@@ -1380,23 +855,13 @@ sketch or construction lines.`,
         ctx?.saveSettingsDebounced?.();
     }
 
-    // У Naistera нет эндпоинта со списком моделей — он фиксированный, из её документации
-    const NAISTERA_MODELS = ['grok', 'nano banana', 'nano banana pro', 'nano banana 2'];
-
-    // По этим словам отличаем рисующие модели от языковых в общем списке /v1/models
-    const IMAGE_MODEL_HINTS = [
-        'dall-e', 'gpt-image', 'imagen', 'nano-banana', 'nano banana', 'flux', 'stable-diffusion',
-        'sdxl', 'midjourney', 'ideogram', 'seedream', 'hidream', 'dreamshaper', 'qwen-image',
-        'wanx', 'image', 'draw', 'paint',
-    ];
-
     /**
      * Тянет список моделей у провайдера, чтобы не заставлять вписывать их руками.
-     * @returns {Promise<string[]>}
+     * @returns {Promise<Array<string|{id: string, name: string}>>}
      */
     async function fetchImageModels(profile) {
         if (!profile) throw new Error('Сначала заполните профиль');
-        if (profile.apiType === 'naistera') return NAISTERA_MODELS.slice();
+        if (profile.apiType === 'naistera') return fetchNaisteraModels(profile.endpoint, profile.apiKey);
 
         const endpoint = String(profile.endpoint || '').trim().replace(/\/+$/, '');
         if (!endpoint) throw new Error('Не заполнен URL эндпоинта');
@@ -1425,65 +890,150 @@ sketch or construction lines.`,
         return drawing.length ? drawing : all;
     }
 
+
+    const getAllExtensionSettings = () => (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext().extensionSettings : null) || {};
+
     /**
-     * У OpenAI-эндпоинта нет соотношения сторон — только фиксированные размеры.
-     * Переводим то, что выбрала модель в теге, в ближайший доступный: настройка
-     * «квадрат/горизонт/вертикаль» руками тут лишняя, кадр задаёт сам тег.
+     * Какие генераторы картинок стоят в Таверне: { sillyimages: 'on' | 'off', … }.
+     * По папке не понять (её переименовывают), а у двух расширений общий ключ настроек,
+     * поэтому смотрим в манифест. null — ещё не опросили.
      */
-    function aspectToOpenAISize(aspect) {
-        const [w, h] = String(aspect || '1:1').split(':').map(Number);
-        if (!w || !h) return '1024x1024';
-        const ratio = w / h;
-        if (ratio > 1.2) return '1792x1024';
-        if (ratio < 0.85) return '1024x1792';
-        return '1024x1024';
+    let installedImageExtensions = null;
+    async function detectImageExtensions() {
+        const names = (tavernExtensions.extensionNames || []).filter(n => n.startsWith('third-party/'));
+        const disabled = new Set(getAllExtensionSettings().disabledExtensions || []);
+        const found = {};
+        await Promise.all(names.map(async name => {
+            try {
+                const res = await fetch(`/scripts/extensions/${name.split('/').map(encodeURIComponent).join('/')}/manifest.json`);
+                const id = res.ok ? matchImageExtension(await res.json()) : null;
+                if (id && found[id] !== 'on') found[id] = disabled.has(name) ? 'off' : 'on';
+            } catch { /* нет манифеста — не наш случай */ }
+        }));
+        installedImageExtensions = found;
+        return found;
     }
 
-    // Ключ настроек расширения sillyimages (его MODULE_NAME)
-    const SILLYIMAGES_KEY = 'inline_image_gen';
+    /** Действующий источник настроек: id расширения, 'own' или '' (авто ничего не нашло). */
+    function currentImageSource() {
+        return resolveImageSource(getImageSettings().source, installedImageExtensions, getAllExtensionSettings());
+    }
 
-    /**
-     * Забирает подключение из sillyimages вместо того, чтобы заставлять вводить
-     * эндпоинт, ключ и модель второй раз. Читаем ТОЛЬКО настройки: его функции
-     * лежат внутри IIFE и снаружи недоступны, вызвать их нельзя при всём желании.
-     *
-     * Ключи там разложены по слотам на каждый тип API (openaiEndpoint, geminiEndpoint…),
-     * со старыми общими полями как запасным вариантом.
-     * @returns {object|null} профиль в формате NOVA
-     */
-    function readSillyImagesProfile() {
-        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-        const s = ctx?.extensionSettings?.[SILLYIMAGES_KEY];
-        if (!s) return null;
+    /** Свой профиль NOVA — его и правит редактор. */
+    function getOwnImageProfile() {
+        const cfg = getImageSettings();
+        return cfg.profiles.find(p => p.id === cfg.active_profile) || cfg.profiles[0] || null;
+    }
 
-        const type = s.apiType === 'gemini' ? 'gemini' : (s.apiType === 'naistera' ? 'naistera' : 'openai');
-        const endpoint = s[`${type}Endpoint`] || s.endpoint || (type === 'naistera' ? 'https://naistera.org' : '');
-        const apiKey = s[`${type}ApiKey`] || s.apiKey || '';
-        const model = s[`${type}Model`] || s.model || (type === 'naistera' ? 'grok' : '');
-        if (!endpoint || !apiKey) return null;
+    /** Профиль, которым рисуем. Чужой источник не подменяем своим молча: это другой ключ и другие деньги. */
+    function getActiveImageProfile() {
+        const source = currentImageSource();
+        return source === 'own' ? getOwnImageProfile() : source ? readSourceProfile(source, getAllExtensionSettings()).profile : null;
+    }
 
+    /** Кто есть в чате — чтобы понять, чьи рефы из чужого расширения подходят. */
+    function imageSourceEnv() {
+        const ctx = SillyTavern.getContext();
+        const profiles = getActiveProfiles();
+        // Первым — имя из профиля NOVA: им модель зовёт героя в описании кадра, им же подписываем реф
+        const namesOf = card => [...profiles.filter(p => !p.isUser && p.chatName && p.chatName === card?.name).map(p => p.name), card?.name].filter(Boolean);
+        const card = ctx.groupId ? null : ctx.characters?.[ctx.characterId];
+        const group = ctx.groupId ? ctx.groups?.find(g => String(g.id) === String(ctx.groupId)) : null;
         return {
-            id: '__sillyimages',
-            get name() { return t('из sillyimages'); },
-            apiType: type,
-            endpoint,
-            apiKey,
-            model,
-            size: s.size || '1024x1024',
-            // У Naistera своё поле соотношения сторон
-            aspect_ratio: (type === 'naistera' ? s.naisteraAspectRatio : s.aspectRatio) || '1:1',
-            image_size: s.imageSize || '1K',
-            fromSillyImages: true,
+            cardName: card?.name || '',
+            charNames: namesOf(card),
+            charAvatar: card?.avatar || '',
+            userNames: [profiles.find(p => p.isUser)?.name, ctx.name1].filter(Boolean),
+            personaAvatar: currentPersonaAvatarId() || '',
+            groupId: ctx.groupId || '',
+            members: (group?.members || []).map(a => ctx.characters.find(c => c.avatar === a)).filter(Boolean).map(c => ({ cardName: c.name, names: namesOf(c) })),
+            chatRefs: ctx.chatMetadata?.iig_refs || null,
         };
     }
 
-    function getActiveImageProfile() {
-        const cfg = getImageSettings();
-        if (cfg.use_sillyimages) {
-            const borrowed = readSillyImagesProfile();
-            if (borrowed) return borrowed;
+    /** Рефы из чужого расширения для текущего чата (без привязки к кадру). */
+    function getSourceReferences() {
+        const source = currentImageSource();
+        if (!getImageSource(source) || getImageSettings().source_refs === false) return [];
+        return listSourceReferences(source, getAllExtensionSettings(), imageSourceEnv());
+    }
+
+    /** Стиль, который уйдёт в запрос: выбранный в чужом расширении, иначе свой. */
+    function getEffectiveImageStyle() {
+        const source = currentImageSource();
+        if (getImageSource(source) && getImageSettings().source_style !== false) {
+            const style = readSourceStyle(source, getAllExtensionSettings());
+            if (style.text) return style.text;
         }
-        return cfg.profiles.find(p => p.id === cfg.active_profile) || cfg.profiles[0] || null;
+        return String(getActiveImageStyle()?.style || '').trim();
+    }
+
+    /** Картинка рефа из чужого расширения → jpeg в base64. Только папки самой Таверны. */
+    async function loadSourceReference(image) {
+        let url = image;
+        if (!/^data:image\//.test(image)) {
+            if (/^[A-Za-z0-9+/=\s]{200,}$/.test(image)) url = `data:image/png;base64,${image}`;
+            else {
+                const path = decodeURIComponent(image.replace(/^\/+/, '').split('?')[0]);
+                if (!/^(user\/|characters\/|User Avatars\/)/.test(path) || path.includes('..')) throw new Error('Реф лежит вне папок Таверны');
+                url = `/${path.split('/').map(encodeURIComponent).join('/')}`;
+            }
+        }
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`Реф не открывается: ${res.status}`);
+        return String(await compressImageFile(await res.blob(), 1024, 0.9)).split(',')[1] || '';
+    }
+
+    /** Одежда из гардероба SLAY — если он загружен и что-то надето. */
+    async function loadSlayOutfits(picked) {
+        const wardrobe = window.slayWardrobe;
+        const settings = getAllExtensionSettings().slay_wardrobe || {};
+        const out = [];
+        try {
+            if (!wardrobe?.isReady?.()) return out;
+            for (const [who, kind, allowed] of [['char', 'bot', settings.sendOutfitImageBot], ['user', 'user', settings.sendOutfitImageUser]]) {
+                const owner = picked.find(r => r.who === who);
+                if (!owner || allowed === false) continue;
+                const image = await wardrobe.getActiveOutfitBase64(kind);
+                if (image) out.push({ name: owner.name, outfit: true, image });
+            }
+        } catch (e) {
+            console.warn('[NOVA] Одежда из SLAY пропущена', e);
+        }
+        return out;
+    }
+
+    /** Всё, что приложить к кадру: свои рефы, затем рефы из чужого расширения. */
+    async function collectShotReferences(prompt, profile) {
+        const limit = imageReferenceLimit(profile);
+        const images = limit ? (await prepareReferences(matchReferences('', prompt))).slice(0, limit) : [];
+        const own = images.length;
+        const notes = [];
+        const picked = pickSourceReferences(getSourceReferences(), prompt);
+        const queue = picked.filter(r => r.image);
+        if (limit && profile.external === 'slay') queue.push(...await loadSlayOutfits(picked));
+        for (const ref of queue) {
+            if (images.length >= limit) break;
+            try {
+                const image = await loadSourceReference(ref.image);
+                if (!image) continue;
+                images.push(image);
+                if (ref.name) notes.push(`Image ${images.length} is ${ref.name}${ref.outfit ? "'s OUTFIT" : ''}${ref.description ? `: ${ref.description}` : ''}.`);
+            } catch (e) {
+                console.warn(`[NOVA] Реф «${ref.name}» пропущен`, e);
+            }
+        }
+        const text = picked.filter(r => r.description && (!r.image || !limit)).map(r => `- ${r.name ? `${r.name}: ` : ''}${r.description}`);
+        console.log(`[NOVA] Рефы к кадру: своих ${own}, из расширения ${images.length - own}`);
+        return { images, notes: notes.join('\n'), text: text.length ? `Reference descriptions:\n${text.join('\n')}` : '' };
+    }
+
+    /** Рисует кадр действующим генератором вместе с рефами и стилем. */
+    async function drawShot(prompt, opts = null) {
+        const profile = getActiveImageProfile();
+        if (!profile) throw new Error(t('Генератор картинок не подключён'));
+        const refs = await collectShotReferences(prompt, profile);
+        return generateNovaImageCore(prompt, profile, refs.images, { ...opts, ref_notes: refs.notes, ref_text: refs.text }, getEffectiveImageStyle());
     }
 
     function getActiveImagePreset() {
@@ -1504,15 +1054,12 @@ sketch or construction lines.`,
         const cfg = getImageSettings();
         if (!cfg.enabled) return 0;
         if (!getActiveImageProfile()) return 0;
-        const n = parseInt(cfg.max_per_batch, 10);
-        return Number.isFinite(n) && n > 0 ? Math.min(n, 5) : 0;
+        return clampImageBudget(cfg.max_per_batch);
     }
 
     /** Может ли этот персонаж прикладывать фото. По умолчанию — да. */
     function canAttachPhoto(handle) {
-        const key = normHandle(handle);
-        if (!key) return false;
-        return !getImageSettings().photo_blocked.map(normHandle).includes(key);
+        return isPhotoAllowedFor(handle, getImageSettings().photo_blocked);
     }
 
     /**
@@ -1539,9 +1086,8 @@ sketch or construction lines.`,
         // с ним словесное описание лица только спорит с образцом
         const cfg = getImageSettings();
         const profile = getActiveImageProfile();
-        const withReferences = cfg.references_enabled !== false
-            && (profile?.apiType === 'gemini' || profile?.apiType === 'naistera')
-            && getActiveReferences().some(r => r.image);
+        const own = cfg.references_enabled !== false ? getActiveReferences().filter(r => r.image) : [];
+        const known = imageReferenceLimit(profile) ? [...own, ...getSourceReferences().filter(r => r.image)] : [];
 
         const preset = getActiveImagePreset();
         return NovaPrompts.imageInstructionBlock({
@@ -1549,33 +1095,14 @@ sketch or construction lines.`,
             target,
             allowedHandles: restricted ? allowed.map(p => p.handle).join(', ') : '',
             protocol: preset?.prompt || '',
-            style: getActiveImageStyle()?.style || '',
-            withReferences,
+            style: getEffectiveImageStyle(),
+            withReferences: known.length > 0,
+            referenceNames: [...new Set(known.map(r => r.name).filter(Boolean))].slice(0, 20).join(', '),
         });
     }
 
     // ─── Референсы внешности ──────────────────────────────────────────────────
 
-    /** Приводит слот референса к полному виду: старые записи могли не иметь части полей. */
-    function normalizeReference(raw) {
-        const src = (raw && typeof raw === 'object') ? raw : {};
-        return {
-            id: src.id || `ref_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            name: String(src.name || '').trim(),
-            image: String(src.image || ''),
-            // К каким авторам привязан — тогда референс уходит автоматически,
-            // когда фото публикует именно этот персонаж
-            handles: Array.isArray(src.handles) ? src.handles.map(normHandle).filter(Boolean) : [],
-            keywords: Array.isArray(src.keywords)
-                ? src.keywords.map(k => String(k).trim()).filter(Boolean)
-                : String(src.keywords || '').split(',').map(k => k.trim()).filter(Boolean),
-            mode: src.mode === 'always' ? 'always' : 'auto',
-            label: src.label === true,
-            // В архиве референс полностью сохранён, но в генерацию не уходит —
-            // мягкая альтернатива удалению для тех, кто нужен не в каждом чате
-            archived: src.archived === true,
-        };
-    }
 
     /** ВСЕ слоты, включая архивные — нужно редактору настроек. */
     function getReferences() {
@@ -1589,30 +1116,6 @@ sketch or construction lines.`,
         return getReferences().filter(r => !r.archived);
     }
 
-    /**
-     * Режет текст на слова. \p{L} вместо \w — иначе кириллица распадается на куски,
-     * а вся затея с русскими именами в ключевых словах разваливается.
-     */
-    function tokenizeForMatch(text) {
-        return String(text || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-    }
-
-    /**
-     * Ключевое слово встречается в тексте ЦЕЛЫМ словом.
-     *
-     * Наивная проверка через includes() ловит корни внутри чужих слов: «ann» триггерится
-     * на «banner» и «announcement», «кот» — на «который». Поэтому сравниваем
-     * последовательности слов, а не подстроки. Ключ из нескольких слов должен идти
-     * подряд: «нанами кенто» не сработает на «нанами сказал кенто».
-     */
-    function keywordMatches(keyword, promptTokens) {
-        const needle = tokenizeForMatch(keyword);
-        if (!needle.length) return false;
-        for (let i = 0; i + needle.length <= promptTokens.length; i++) {
-            if (needle.every((word, j) => promptTokens[i + j] === word)) return true;
-        }
-        return false;
-    }
 
     /**
      * Какие референсы приложить к этому кадру.
@@ -1631,31 +1134,7 @@ sketch or construction lines.`,
         if (cfg.references_enabled === false) return [];
 
         const refs = getActiveReferences().filter(r => r.image);
-        const promptTokens = tokenizeForMatch(imagePrompt);
-        const picked = [];
-        const seen = new Set();
-
-        const take = ref => {
-            if (seen.has(ref.id)) return;
-            seen.add(ref.id);
-            picked.push(ref);
-        };
-
-        // Порядок важен: при упоре в лимит обрезается хвост, а не главное лицо.
-        //
-        // Референс автора поста раньше подставлялся ВСЕГДА, независимо от того, о ком
-        // на самом деле фото — расчёт был на селфи. Но автор далеко не всегда его
-        // герой: Годжо может сфотографировать спящую Нанами и подписать это своей
-        // шуткой — тогда в кадре она, а не он, и вставлять лицо Годжо было прямой
-        // ошибкой (баг: референс автора всегда лип к фото, даже когда речь шла только
-        // о ком-то другом). Протокол промпта требует называть героя кадра ИМЕНЕМ
-        // ЗАГЛАВНЫМИ («WHO IS IN FRAME: lead with the FIRST NAME IN CAPS») — поэтому
-        // ключевых слов достаточно и для селфи, и для чужого кадра: подставляется тот,
-        // кто действительно назван на фото, а не тот, кто его выложил.
-        refs.filter(r => r.mode === 'always').forEach(take);
-        refs.filter(r => r.keywords.some(k => k.length >= 2 && keywordMatches(k, promptTokens))).forEach(take);
-
-        return picked.slice(0, NOVA_MAX_REFERENCES);
+        return pickReferences(refs, imagePrompt, NOVA_MAX_REFERENCES);
     }
 
     /** Читает сохранённый файл референса и отдаёт чистый base64 без префикса data:. */
@@ -1730,80 +1209,6 @@ sketch or construction lines.`,
         return out;
     }
 
-    /**
-     * Вытаскивает из текста тег генерации картинки — в том же виде, что понимает
-     * sillyimages, чтобы привычка и готовые промпты работали и здесь:
-     *   <img data-iig-instruction='{"prompt":"...","aspect_ratio":"3:4"}' src="[IMG:GEN]">
-     *   [IMG:GEN:{"prompt":"..."}]                                        (старый формат)
-     *
-     * Разбирать сам тег обязана NOVA: sillyimages сканирует сообщения чата,
-     * а посты ленты живут в своей панели и до него не доходят.
-     *
-     * @returns {{tag: string, data: object}|null} tag — что вырезать из текста
-     */
-    function extractImageTag(text) {
-        const source = String(text || '');
-        if (!source.includes('IMG:GEN')) return null;
-
-        const parseJson = raw => {
-            if (!raw) return null;
-            // Убираем экранирование кавычек, которое добавляют LLM (в т.ч. множественные слэши)
-            const cleaned = String(raw)
-                .replace(/\\+"/g, '"')
-                .replace(/&quot;/g, '"')
-                .replace(/&#39;/g, "'")
-                .trim();
-            
-            try { return JSON.parse(cleaned); } catch {}
-            try { return JSON.parse(cleaned.replace(/'/g, '"')); } catch {}
-            
-            // Если JSON безнадежно сломан, пробуем вытащить prompt регуляркой
-            const promptMatch = cleaned.match(/"prompt"\s*:\s*"((?:\\"|[^"])*)"/i) || cleaned.match(/"description"\s*:\s*"((?:\\"|[^"])*)"/i);
-            if (promptMatch) return { prompt: promptMatch[1] };
-            
-            return { prompt: cleaned }; // В крайнем случае используем всё содержимое как промпт
-        };
-
-        // Основной случай — именно то, что просим у модели: одинарная кавычка снаружи,
-        // двойные внутри JSON (см. промпт про строгий формат). Захват ЖАДНЫЙ ([\s\S]*),
-        // а не ленивый: промпт — обычная английская проза и почти всегда содержит
-        // апострофы («character's», «don't»). Ленивый захват останавливался на ПЕРВОМ
-        // таком апострофе, приняв его за закрывающую кавычку — промпт обрезался
-        // посреди слова, а хвост сырого тега оставался видимым текстом в посте.
-        // Жадный ищет ПОСЛЕДНЮЮ одинарную кавычку перед закрывающим '>' тега, а внутри
-        // JSON с двойными кавычками одиночный апостроф больше ни с чем не спутать.
-        let tagMatch = source.match(/<img\b[^>]*?data-iig-instruction\s*=\s*\\?'([\s\S]*)\\?'[^>]*>/i);
-
-        // Запасной случай — модель перепутала и обернула двойными кавычками. Тут жадность
-        // уже опасна: внутри самого тега рядом лежит src="...", тоже в двойных кавычках,
-        // и жадный поиск заехал бы в него. Разбор кавычек внутри содержимого — на parseJson.
-        if (!tagMatch) {
-            tagMatch = source.match(/<img\b[^>]*?data-iig-instruction\s*=\s*\\?"([\s\S]*?)\\?"[^>]*>/i);
-        }
-
-        if (tagMatch) {
-            const data = parseJson(tagMatch[1]);
-            if (data) return { tag: tagMatch[0], data };
-        }
-
-        // Старый формат: [IMG:GEN:{...}]
-        const start = source.indexOf('[IMG:GEN:');
-        if (start !== -1) {
-            let depth = 0;
-            for (let i = start + 'IMG:GEN:'.length; i < source.length; i++) {
-                if (source[i] === '{') depth++;
-                else if (source[i] === '}') depth--;
-                else if (source[i] === ']' && depth <= 0) {
-                    const tag = source.slice(start, i + 1);
-                    const data = parseJson(tag.slice('[IMG:GEN:'.length, -1));
-                    if (data) return { tag, data };
-                    break;
-                }
-            }
-        }
-
-        return null;
-    }
 
     /**
      * Переносит описание из тега в поля объекта и вычищает тег из текста:
@@ -1853,71 +1258,13 @@ sketch or construction lines.`,
     // задаёт и всё выглядит как раньше.
     // background используется только когда у треда НЕТ своей картинки-обоев —
     // загруженная картинка всегда в приоритете.
-    const NOVA_DM_THEMES = [
-        {
-            id: 'default', get name() { return t('Обычная'); }, background: null, vars: null,
-            userBubble: null, otherBubble: null,
-        },
-        {
-            id: 'love', get name() { return t('Романтика'); },
-            background: 'linear-gradient(160deg, #2a1520 0%, #3d1d2e 55%, #241019 100%)',
-            userBubble: '#a8355f', otherBubble: '#3a2130',
-            vars: {
-                'user-bubble': '#a8355f', 'user-text': '#ffffff',
-                'other-bubble': '#3a2130', 'other-text': '#f5e3ea',
-                surface: '#1e0f18', card: '#33202c',
-                'card-text': '#f5e3ea', accent: '#e0729c', 'accent-text': '#1e0f18',
-                text: '#f7e9ef', muted: '#c9a3b5', border: '#59374a',
-            },
-        },
-        {
-            id: 'midnight', get name() { return t('Полночь'); },
-            background: 'linear-gradient(160deg, #0f2027 0%, #203a43 55%, #16242b 100%)',
-            userBubble: '#2f5d8a', otherBubble: '#1d2f38',
-            vars: {
-                'user-bubble': '#2f5d8a', 'user-text': '#ffffff',
-                'other-bubble': '#1d2f38', 'other-text': '#dce8ef',
-                surface: '#0c1a20', card: '#1a2c35',
-                'card-text': '#dce8ef', accent: '#6fa8dc', 'accent-text': '#0c1a20',
-                text: '#e8eef2', muted: '#93a9b5', border: '#2f4a58',
-            },
-        },
-        {
-            id: 'forest', get name() { return t('Лес'); },
-            background: 'linear-gradient(160deg, #282b22 0%, #1b1c18 60%, #131410 100%)',
-            userBubble: '#59654a', otherBubble: '#1b1c18',
-            vars: {
-                'user-bubble': '#59654a', 'user-text': '#eaeee4',
-                'other-bubble': '#1b1c18', 'other-text': '#e3e8de',
-                surface: '#131410', card: '#282b22',
-                'card-text': '#e3e8de', accent: '#a9bd9d', 'accent-text': '#131410',
-                text: '#e3e8de', muted: '#a3b391', border: '#6d7c58',
-            },
-        },
-        {
-            id: 'sunset', get name() { return t('Закат'); },
-            background: 'linear-gradient(160deg, #2b1220 0%, #6b2f3d 55%, #94472f 100%)',
-            userBubble: '#b04a5f', otherBubble: '#33202a',
-            vars: {
-                'user-bubble': '#b04a5f', 'user-text': '#ffffff',
-                'other-bubble': '#33202a', 'other-text': '#f7e6dd',
-                surface: '#24121c', card: '#3a2430',
-                'card-text': '#f7e6dd', accent: '#ff8f6b', 'accent-text': '#24121c',
-                text: '#fdeee6', muted: '#d3ab9c', border: '#5c3341',
-            },
-        },
-    ];
-
-    // Полный список ключей — чтобы при смене темы гарантированно снять переменные
-    // прошлой, а не оставить их подмешанными в новую
-    const NOVA_DM_THEME_VAR_KEYS = [
-        'user-bubble', 'user-text', 'other-bubble', 'other-text',
-        'surface', 'card', 'card-text', 'accent', 'accent-text', 'text', 'muted', 'border',
-    ];
+    const NOVA_DM_THEMES = createDMThemes(t);
 
     function getDMTheme(id) {
-        return NOVA_DM_THEMES.find(t => t.id === id) || NOVA_DM_THEMES[0];
+        return pickDMTheme(NOVA_DM_THEMES, id);
     }
+
+
 
     /**
      * Прокидывает цвета темы CSS-переменными на весь экран переписки.
@@ -1944,22 +1291,10 @@ sketch or construction lines.`,
         applyDMThemeVars(getDMTheme('default'));
     }
 
-    const NOVA_RELATIONSHIP_BUCKETS = [
-        { min: 0, get label() { return t('Враждебность'); }, get color() { return isLightTheme() ? '#c2414b' : '#e0888f'; } },
-        { min: 20, get label() { return t('Неприязнь'); }, get color() { return isLightTheme() ? '#b8672a' : '#e0aa82'; } },
-        { min: 40, get label() { return t('Нейтралитет'); }, get color() { return isLightTheme() ? '#687080' : '#a3a8b5'; } },
-        { min: 60, get label() { return t('Приятели'); }, get color() { return isLightTheme() ? '#2e8b4a' : '#8ecf9e'; } },
-        { min: 80, get label() { return t('Друзья'); }, get color() { return isLightTheme() ? '#a8750a' : '#f0c675'; } },
-        { min: 95, get label() { return t('Близкие друзья'); }, get color() { return isLightTheme() ? '#b0409a' : '#e08ecf'; } },
-    ];
+    const NOVA_RELATIONSHIP_BUCKETS = createRelationshipBuckets({ t, isLightTheme });
 
     function relationshipBucketForAffinity(affinity) {
-        let bucket = NOVA_RELATIONSHIP_BUCKETS[0];
-        for (const b of NOVA_RELATIONSHIP_BUCKETS) {
-            if (affinity >= b.min) bucket = b;
-            else break;
-        }
-        return bucket;
+        return bucketForAffinity(NOVA_RELATIONSHIP_BUCKETS, affinity);
     }
 
     function relationshipStatusForAffinity(affinity) {
@@ -1968,17 +1303,6 @@ sketch or construction lines.`,
 
     function relationshipColorForAffinity(affinity) {
         return relationshipBucketForAffinity(affinity).color;
-    }
-
-    /**
-     * Симпатия и её сдвиги теперь могут быть дробными (0.5, -1.5 — см. промпт),
-     * а не только целыми — округляем показ до одного знака после запятой (не
-     * больше, иначе вылезет "67.30000000000001%" из повторных +0.1/-0.1) и
-     * запятая вместо точки — той же локали, что уже используют деньги
-     * (formatMoney), а не голая JS-точка посреди русского интерфейса.
-     */
-    function formatAffinity(n) {
-        return Number(n || 0).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
     }
 
     /** Тот же chatId, каким уже ключуются chatFeeds — берётся отсюда же, чтобы не разъехаться. */
@@ -1994,27 +1318,7 @@ sketch or construction lines.`,
         if (!ctx.extensionSettings.NOVA) ctx.extensionSettings.NOVA = {};
 
         const store = ctx.extensionSettings.NOVA;
-        if (!store.relationshipsByChat || typeof store.relationshipsByChat !== 'object') {
-            store.relationshipsByChat = {};
-        }
-        // Миграция: раньше отношения были ОДНИ на все чаты сразу — своего chatId
-        // у них не было в принципе. Переносим в тот чат, что открыт прямо сейчас,
-        // раз другого способа понять, к какой ролке они относились, нет
-        if (store.relationships && typeof store.relationships === 'object'
-            && Object.keys(store.relationshipsByChat).length === 0) {
-            store.relationshipsByChat[getCurrentChatId()] = store.relationships;
-            delete store.relationships;
-        }
-
-        const chatId = getCurrentChatId();
-        if (!store.relationshipsByChat[chatId] || typeof store.relationshipsByChat[chatId] !== 'object') {
-            store.relationshipsByChat[chatId] = structuredClone(NOVA_RELATIONSHIP_DEFAULTS);
-        }
-        const rel = store.relationshipsByChat[chatId];
-        if (!Array.isArray(rel.tracked)) rel.tracked = [];
-        if (!rel.data || typeof rel.data !== 'object') rel.data = {};
-        if (typeof rel.unreadCount !== 'number') rel.unreadCount = 0;
-        return rel;
+        return ensureRelationshipSettings(store, getCurrentChatId(), NOVA_RELATIONSHIP_DEFAULTS);
     }
 
     function saveRelationshipSettings() {
@@ -2030,42 +1334,31 @@ sketch or construction lines.`,
     function getRelationshipRecord(handle) {
         const rel = getRelationshipSettings();
         const key = normHandle(handle);
-        if (!rel.data[key]) rel.data[key] = { affinity: 50, status: '', reactions: [], tier: 0 };
-        const rec = rel.data[key];
-        if (typeof rec.status !== 'string') rec.status = '';
-        if (!Array.isArray(rec.reactions)) rec.reactions = [];
-        // Уровень сверх шкалы 0-100 — растёт, пока продолжают копиться положительные
-        // события уже на самом верху (100%), и падает симметрично на самом дне (0%).
-        // Число само по себе там больше не двигается, а прогресс — реальный, не
-        // косметика — должен куда-то деваться.
-        if (typeof rec.tier !== 'number') rec.tier = 0;
-        return rec;
+        return ensureRelationshipRecord(rel, key);
     }
 
-    /** Одна реакция почти слово в слово повторяет другую: 80% слов короткой из них — в длинной. */
-    function isNearDuplicateReaction(a, b) {
-        const words = s => new Set(String(s || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean));
-        const wa = words(a);
-        const wb = words(b);
-        if (!wa.size || !wb.size) return false;
-        const [small, big] = wa.size <= wb.size ? [wa, wb] : [wb, wa];
-        if (small.size < 3) return [...small].join(' ') === [...big].join(' ');
-        let common = 0;
-        small.forEach(w => { if (big.has(w)) common++; });
-        return common / small.size >= 0.8;
-    }
-
-    /** Готовый блок инструкций про симпатию для промпта — пустая строка, если некого отслеживать. */
-    function buildRelationshipInstruction(userHandle, target = 'feed') {
+    /**
+     * Готовый блок инструкций про симпатию для промпта — пустая строка, если некого отслеживать.
+     * @param {string[]} [writers] кто может ответить в этом запросе; по умолчанию — все активные
+     */
+    function buildRelationshipInstruction(userHandle, target = 'feed', writers = getActiveProfiles().filter(p => !p.isUser).map(p => p.handle)) {
         const rel = getRelationshipSettings();
-        if (!rel.tracked.length) return '';
+        const present = new Set(writers.map(normHandle));
+        const tracked = rel.tracked.filter(h => present.has(h));
+        if (!tracked.length) return '';
         // Для тех, у кого ещё нет ни одной записи, отдельно просим не начинать с
         // нейтральных 50%, а прикинуть текущее состояние отношений по всей
         // истории РП — иначе давние друзья по сюжету стартуют как незнакомцы
-        const newHandles = rel.tracked.filter(h => !rel.data[h]?.reactions?.length);
+        const isNew = h => !rel.data[h]?.reactions?.length && !rel.data[h]?.status;
+        const newHandles = tracked.filter(isNew);
+        // Нейтральные 50% новичка — заглушка, а не факт: её модели не показываем
+        const currentState = tracked.filter(h => !isNew(h)).map(h => {
+            const { affinity, status, tier } = rel.data[h];
+            return `@${h}: ${Math.round(affinity)}/100${status ? `, "${status}"` : ''}${tier ? `, ${Math.abs(tier)} step(s) ${tier > 0 ? 'above the top' : 'below the bottom'} of the scale` : ''}`;
+        }).join('\n');
         // Прошлые реакции — чтобы модель не писала каждую «вслепую» одним и тем же
         // шаблоном. Пометки ручного пересчёта («Сейчас: …») — не реакции, пропускаем
-        const recentReactions = rel.tracked.map(h => {
+        const recentReactions = tracked.map(h => {
             const list = (rel.data[h]?.reactions || [])
                 .map(r => String(r.text || '').trim())
                 .filter(text => text && !/^(Сейчас|Now):/.test(text))
@@ -2073,132 +1366,38 @@ sketch or construction lines.`,
             return list.length ? `@${h}: ${list.map(text => `"${text}"`).join(' / ')}` : '';
         }).filter(Boolean).join('\n');
         return NovaPrompts.relationshipInstructionBlock({
-            trackedHandles: rel.tracked.map(h => `@${h}`).join(', '),
+            trackedHandles: tracked.map(h => `@${h}`).join(', '),
             newHandles: newHandles.map(h => `@${h}`).join(', '),
             userHandle,
             target,
             recentReactions,
+            currentState,
         });
     }
 
-    // Достаёт JSON-объект из тега вида <span data-XXX='{...}'> — общий разбор для
-    // всех наших span-тегов (симпатия, музыка, решение про аватар). Закрывающий
-    // </span> необязателен (модель сплошь и рядом не закрывает тег, особенно когда
-    // следом вплотную идёт ещё один такой же). Раньше искали регэкспом закрывающую
-    // одинарную кавычку — но названия треков сплошь и рядом содержат апострофы
-    // ("I'm Drowning"), которые ломали и ленивый поиск (обрывался на первом же
-    // апострофе внутри JSON), и жадный (проглатывал соседний тег целиком, если тот
-    // идёт следом без </span> между ними). Вместо этого просто считаем скобки самого
-    // JSON, как extractBalancedJson — тогда апостроф внутри строки ничего не значит,
-    // останавливаемся ровно на СВОЕЙ закрывающей `}`.
-    /**
-     * Разбирает JSON из тега С УЧЁТОМ экранирования кавычек — но БЕЗ какой-либо
-     * нормализации входа. Легитимно экранированная кавычка внутри значения
-     * (название трека вроде The Weeknd - "Save Your Tears", реплика с цитатой
-     * в reaction/note) после одного прохода JSON.parse внешнего конверта доходит
-     * сюда как настоящая пара backslash+quote (\") — и это НОРМАЛЬНЫЙ, корректный
-     * escape, сканер ниже обязан читать его как "экранированная кавычка, остаёмся
-     * в строке", а не резать заранее.
-     */
-    function scanSpanTagJsonOnce(source, attrName) {
-        const attrRe = new RegExp(`<span\\b[^>]*?${attrName}\\s*=\\s*\\\\?['"]`, 'i');
-        const startMatch = source.match(attrRe);
-        if (!startMatch) return null;
-
-        const tagStart = startMatch.index;
-        const jsonStart = startMatch.index + startMatch[0].length;
-        if (source[jsonStart] !== '{') return null;
-
-        let depth = 0;
-        let inString = false;
-        let escaped = false;
-        let jsonEnd = -1;
-        for (let i = jsonStart; i < source.length; i++) {
-            const ch = source[i];
-            if (escaped) { escaped = false; continue; }
-            if (ch === '\\') { if (inString) escaped = true; continue; }
-            if (ch === '"') { inString = !inString; continue; }
-            if (inString) continue;
-            if (ch === '{') depth++;
-            else if (ch === '}') {
-                depth--;
-                if (depth === 0) { jsonEnd = i + 1; break; }
-            }
-        }
-        if (jsonEnd === -1) return null;
-
-        // После JSON — закрывающая кавычка атрибута, что угодно до '>', опционально </span>
-        const restMatch = source.slice(jsonEnd).match(/^\\?['"][^>]*>(?:\s*<\/span>)?/i);
-        if (!restMatch) return null;
-
-        return { tag: source.slice(tagStart, jsonEnd + restMatch[0].length), json: source.slice(jsonStart, jsonEnd), source };
+    /** Блок «не ходи по кругу» для ленты: заезженные обороты каждого автора + уже сказанное в ветке. */
+    function buildFeedFreshness(userHandle, target = 'feed', threadReplies = []) {
+        const notUser = e => normHandle(e.author) !== normHandle(userHandle);
+        const line = e => `${e.author}: ${e.text.replace(/\s+/g, ' ').trim().slice(0, 160)}`;
+        return NovaPrompts.freshnessBlock({
+            target,
+            wornPhrases: describeWornPhrases(flattenPosts(feedPosts).filter(notUser), getActiveProfiles().map(p => p.name)),
+            saidLines: flattenPosts(threadReplies).filter(e => e.text && notUser(e)).slice(-15).map(line).join('\n'),
+        });
     }
 
-    /**
-     * Достаёт JSON-тег из текста, устойчиво к двум РАЗНЫМ вещам, которые обе
-     * выглядят как "backslash перед кавычкой" и которые нельзя лечить одним и тем
-     * же способом:
-     *
-     * 1. Легитимный escape — кавычка внутри ДАННЫХ (название трека, заметка,
-     *    реплика с цитатой). Сканер обязан прочитать её как есть, ничего не трогая.
-     * 2. Модель переэкранировала ГРАНИЦЫ самого тега (пишет \\" вместо \" —
-     *    перебарщивает с "экранируй кавычки" из промпта). Тут, наоборот, лишний
-     *    backslash нужно снять, иначе подсчёт кавычек/скобок съезжает.
-     *
-     * Раньше нормализация \+" -> " применялась вслепую ко ВСЕМУ источнику перед
-     * сканированием — чинила случай 2, но заодно разрушала случай 1: превращала
-     * "Save Your Tears\" в оборванную строку, и извлечение падало на любом
-     * треке/реплике с кавычкой внутри (баг, не редкий — ровно про это жаловались
-     * на отправку музыки). Теперь сначала пробуем БЕЗ нормализации — она не портит
-     * случай 1 и успешно разбирает подавляющее большинство тегов, включая случай 1.
-     * Только если результата нет или он не парсится (значит, скорее всего, случай 2)
-     * — пересканируем с нормализацией всего источника целиком.
-     */
-    function extractSpanTagJson(source, attrName) {
-        const plain = scanSpanTagJsonOnce(source, attrName);
-        if (plain && parseTagJson(plain.json)) return plain;
-
-        // source отдаём нормализованным — вызывающий код режет/сравнивает tag
-        // именно относительно НЕГО, а не исходного item.text: при переэкранировании
-        // они больше не совпадают посимвольно.
-        return scanSpanTagJsonOnce(source.replace(/\\+"/g, '"'), attrName);
+    /** То же для лички: последние реплики персонажей и их заезженные обороты. */
+    function buildDMFreshness(thread) {
+        const theirs = (thread.messages || [])
+            .filter(m => m.sender !== 'user' && m.text)
+            .map(m => ({ author: m.sender_handle || thread.handle, text: String(m.text) }));
+        return NovaPrompts.freshnessBlock({
+            target: thread.isGroup ? 'group' : 'dm',
+            wornPhrases: describeWornPhrases([...theirs].reverse(), getActiveProfiles().map(p => p.name)),
+            saidLines: theirs.slice(-6).map(e => `${e.author}: ${e.text.replace(/\s+/g, ' ').trim().slice(0, 200)}`).join('\n'),
+        });
     }
 
-    /**
-     * Общий разбор JSON, найденного extractSpanTagJson — та же логика "как есть,
-     * потом с нормализацией", но теперь уже на уровне самого JSON.parse, а не
-     * поиска границ. Нужна отдельно от extractSpanTagJson, потому что тег может
-     * быть найден корректно, но всё равно не распарситься с первой попытки —
-     * см. комментарий там же.
-     */
-    function parseTagJson(json) {
-        const plain = json.replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim();
-        try { return JSON.parse(plain); } catch {}
-        try { return JSON.parse(plain.replace(/'/g, '"')); } catch {}
-
-        const normalized = json.replace(/\\+"/g, '"').replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim();
-        try { return JSON.parse(normalized); } catch {}
-        try { return JSON.parse(normalized.replace(/'/g, '"')); } catch {}
-        return null;
-    }
-
-    /**
-     * Вытаскивает из текста тег про сдвиг симпатии — тот же формат, что и у фото:
-     *   <span data-nova-relationship='{"affinity_delta":3,"reaction":"..."}'></span>
-     */
-    function extractRelationshipTag(text) {
-        const source = String(text || '');
-        if (!source.includes('data-nova-relationship')) return null;
-
-        const found = extractSpanTagJson(source, 'data-nova-relationship');
-        if (!found) return null;
-
-        // См. parseTagJson: сперва как есть (не портит легитимные кавычки внутри
-        // reaction), нормализация переэкранирования — только запасным вариантом.
-        const data = parseTagJson(found.json);
-        if (!data) return null;
-        return { tag: found.tag, data, source: found.source };
-    }
 
     /**
      * Переносит сдвиг симпатии и реакцию из тега в сохранённые данные персонажа,
@@ -2218,70 +1417,23 @@ sketch or construction lines.`,
         item.text = String(found.source).replace(found.tag, '').replace(/\s{2,}/g, ' ').trim();
         if (!handle || !isTrackedHandle(handle)) return;
 
-        // До одного знака после запятой — модели разрешено присылать дробные сдвиги
-        // (0.5, -1.5) для "чуть-чуть, но не совсем ничего", не только целые. Округляем
-        // до 0.1, а не оставляем как есть, — иначе рано или поздно придёт что-то вроде
-        // 0.30000000004 из-за собственной арифметики модели, и это осядет в истории.
-        const rawDelta = Number(found.data.affinity_delta);
-        const delta = Number.isFinite(rawDelta) ? Math.max(-10, Math.min(10, Math.round(rawDelta * 10) / 10)) : 0;
-        let reaction = String(found.data.reaction || '').trim();
-        const status = String(found.data.status || '').trim();
-        const rawEstimate = found.data.affinity_estimate;
-        const hasEstimate = rawEstimate !== undefined && rawEstimate !== null && rawEstimate !== '' && Number.isFinite(Number(rawEstimate));
-        const estimate = hasEstimate ? Math.max(0, Math.min(100, Math.round(Number(rawEstimate)))) : null;
+        const parsed = parseRelationshipData(found.data);
         // Нечего запоминать и нечего откатывать — не создаём пустую запись
-        if (!reaction && !delta && !status && estimate === null) return;
+        if (!parsed) return;
 
         const rec = getRelationshipRecord(handle);
-        const isFirstEvent = rec.reactions.length === 0;
-        // Почти дословный повтор недавней реакции — сдвиг симпатии записываем, а текст нет
-        if (reaction && rec.reactions.slice(0, 8).some(r => isNearDuplicateReaction(r.text, reaction))) reaction = '';
-        // Значение ДО этого события целиком — не только дельта, а вообще всё, что
-        // тут может произойти (в т.ч. стартовая оценка ниже). Нужно, чтобы откат
-        // при удалении поста мог восстановить ровно то, что было, а не просто
-        // вычесть дельту — та не знает про applied estimate и про клэмп на 0/100,
-        // из-за чего откат иначе съезжал (см. revertRelationshipEvent).
-        const prevAffinity = rec.affinity;
-        const prevTier = rec.tier || 0;
-        // Первая оценка для этого героя — берём её за стартовую точку вместо
-        // нейтральных 50%, а не молча копим сдвиги поверх произвольного дефолта:
-        // давние друзья по сюжету не должны стартовать как незнакомцы
-        if (estimate !== null && isFirstEvent) rec.affinity = estimate;
-        rec.affinity = Math.max(0, Math.min(100, rec.affinity + delta));
-        // Модель присылает статус не всегда — только когда есть что сказать точнее
-        // числа. Пока не пришлёт свой, показываем вычисленный из симпатии.
-        if (status) rec.status = status;
-        // Число упёрлось в потолок/дно и дальше физически не движется — но событие
-        // всё равно было настоящим. Продолжающийся рост/падение уходит в уровень:
-        // +1 за каждое положительное событие уже на 100%, -1 симметрично на 0%.
-        // В отличие от обычной смены статуса (та копится в бейдж на вкладке, без
-        // тостов — навязчиво), апгрейд уровня достаточно редкий, чтобы всплывающее
-        // уведомление того стоило.
-        if (prevAffinity >= 100 && rec.affinity >= 100 && delta > 0) {
-            rec.tier = prevTier + 1;
+        const { tierChange, eventId } = applyRelationshipUpdate(rec, parsed);
+        if (tierChange) {
             const name = item.name || item.sender_name || handle;
-            toastr.success(`${name}: ${t('ур.')} ${rec.tier}${rec.status ? ' — ' + rec.status : ''}`, t('✨ Апгрейд отношений!'));
-        } else if (prevAffinity <= 0 && rec.affinity <= 0 && delta < 0) {
-            rec.tier = prevTier - 1;
-            const name = item.name || item.sender_name || handle;
-            toastr.warning(`${name}: ${t('ур.')} ${Math.abs(rec.tier)}${rec.status ? ' — ' + rec.status : ''}`, t('💔 Кризис отношений'));
+            const level = `${name}: ${t('ур.')} ${Math.abs(rec.tier)}${rec.status ? ' — ' + rec.status : ''}`;
+            if (tierChange === 'up') toastr.success(level, t('✨ Апгрейд отношений!'));
+            else toastr.warning(level, t('💔 Кризис отношений'));
         }
-        if (reaction || delta || (estimate !== null && isFirstEvent)) {
-            // id — память об этом конкретном посте/сообщении: если его потом удалят,
-            // revertRelationshipsDeep найдёт именно эту запись и откатит именно её
-            // (не последнюю по времени, которая могла прийти уже от другого,
-            // более свежего поста)
-            const eventId = `relev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-            rec.reactions.unshift({ id: eventId, text: reaction, delta, prevAffinity, prevTier, time: Date.now() });
-            // Запас побольше: запись, вытесненная из истории, разучится откатываться
-            // при удалении своего поста — affinity останется применённым навсегда
-            rec.reactions = rec.reactions.slice(0, 50);
+        if (eventId) {
+            // id — память об этом посте/сообщении: при удалении revertRelationshipsDeep
+            // откатит именно эту запись, а не последнюю по времени
             item.relationshipEvent = { handle: normHandle(handle), id: eventId };
-
-            // Раньше бейдж копился только при смене статус-бакета (шаг ~20%), а
-            // обычные +1/+2 не показывали вообще ничего — снаружи это выглядело как
-            // «уведомления пропали», хотя симпатия реально менялась. Тосты на каждое
-            // событие были бы навязчивы (см. апгрейд уровня выше), а бейдж — нет.
+            // Бейдж на вкладке копится на каждое событие (тосты на каждое были бы навязчивы)
             const rel = getRelationshipSettings();
             rel.unreadCount = (rel.unreadCount || 0) + 1;
             updateRelationshipBadge();
@@ -2292,19 +1444,9 @@ sketch or construction lines.`,
     /** Откатывает конкретный сдвиг симпатии по id — используется при удалении поста/сообщения. */
     function revertRelationshipEvent(handle, eventId) {
         if (!handle || !eventId) return;
-        const rec = getRelationshipRecord(handle);
-        const idx = rec.reactions.findIndex(r => r.id === eventId);
-        if (idx === -1) return;
-        const [entry] = rec.reactions.splice(idx, 1);
-        // Точное значение ДО события — надёжнее, чем «отнять дельту»: та не отменяет
-        // применённую стартовую оценку (affinity_estimate) и не переживает клэмп на
-        // границах 0/100 (0-5=0, а не -5 — вычитание задним числом даёт не то число).
-        // Записи, сохранённые до этого фикса, prevAffinity не имеют — для них
-        // старое поведение как запасной вариант.
-        rec.affinity = typeof entry.prevAffinity === 'number'
-            ? entry.prevAffinity
-            : Math.max(0, Math.min(100, rec.affinity - entry.delta));
-        if (typeof entry.prevTier === 'number') rec.tier = entry.prevTier;
+        // Ищем по id, а не по нику: после смены ника запись лежит уже под новым
+        const rec = Object.values(getRelationshipSettings().data).find(d => d?.reactions?.some(x => x.id === eventId));
+        if (!rec || !revertRelationshipEntry(rec, eventId)) return;
 
         // Бейдж на сердечке считает НЕПРОЧИТАННЫЕ события, а откат убирает само
         // событие — счётчик обязан ехать за ним. Без этого перегенерация поста
@@ -2375,14 +1517,7 @@ sketch or construction lines.`,
     function recordSharedTracks(tracks) {
         if (!Array.isArray(tracks) || !tracks.length) return;
         const list = getRecentMusicTracks();
-        tracks.forEach(raw => {
-            const clean = String(raw || '').trim();
-            if (!clean) return;
-            const dupIdx = list.findIndex(t => t.toLowerCase() === clean.toLowerCase());
-            if (dupIdx !== -1) list.splice(dupIdx, 1);
-            list.push(clean);
-        });
-        while (list.length > 25) list.shift();
+        addRecentTracks(list, tracks);
         const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         ctx?.saveSettingsDebounced?.();
     }
@@ -2410,25 +1545,6 @@ sketch or construction lines.`,
         return NovaPrompts.userCommandInstructionBlock(command);
     }
 
-    /**
-     * Вытаскивает из текста тег про присланный трек/плейлист — тот же формат,
-     * что и у фото/симпатии: <span data-nova-music='{"tracks":[...]}'></span>
-     */
-    function extractMusicTag(text) {
-        const source = String(text || '');
-        if (!source.includes('data-nova-music')) return null;
-
-        const found = extractSpanTagJson(source, 'data-nova-music');
-        if (!found) return null;
-
-        // См. parseTagJson: сперва как есть — не портит легитимную кавычку в
-        // названии трека или заметке, нормализация переэкранирования — запасным
-        // вариантом. Именно тут раньше ломались треки вида The Weeknd - "Save
-        // Your Tears": слепая нормализация резала кавычки в самом названии.
-        const data = parseTagJson(found.json);
-        if (!data) return null;
-        return { tag: found.tag, data, source: found.source };
-    }
 
     /**
      * Переносит присланный трек/плейлист в реальную очередь MoodTube и вычищает
@@ -2443,22 +1559,16 @@ sketch or construction lines.`,
         // См. комментарий в absorbRelationshipTag — режем относительно found.source
         item.text = String(found.source).replace(found.tag, '').replace(/\s{2,}/g, ' ').trim();
 
-        const tracks = Array.isArray(found.data.tracks)
-            ? found.data.tracks.map(t => String(t || '').trim()).filter(Boolean).slice(0, 20)
-            : [];
-        if (!tracks.length) return;
+        const share = normalizeMusicShare(found.data);
+        if (!share) return;
 
-        recordSharedTracks(tracks);
-
-        // playlist_name — необязательное поле: заполнено, когда это именно ИМЕНОВАННЫЙ
-        // плейлист (квадратик со списком по клику), а не обычный разовый трек/парочка треков.
-        const playlistName = String(found.data.playlist_name || '').trim();
+        recordSharedTracks(share.tracks);
 
         // Карточка в ленте/переписке — трек НЕ уходит в MoodTube сам по себе, только
         // по нажатию кнопки на самой карточке (playMoodTubeTracksNow). Автопостановка
         // в очередь запускала воспроизведение сама, если MoodTube ничего не играл —
         // ровно то самопроизвольное включение, которого быть не должно.
-        item.musicShare = { tracks, note: String(found.data.note || '').trim(), playlistName };
+        item.musicShare = share;
     }
 
     /**
@@ -2522,13 +1632,6 @@ sketch or construction lines.`,
     // а состояние play/pause добираем опросом isPlaying() (см. startMoodTubeStatePoll).
     let moodTubeHasProgressEvents = false;
 
-    function formatMoodTubeTime(sec) {
-        sec = Math.max(0, Math.floor(sec || 0));
-        const m = Math.floor(sec / 60);
-        const s = sec % 60;
-        return `${m}:${s < 10 ? '0' : ''}${s}`;
-    }
-
     function renderMoodTubeProgress() {
         // Полоска и время есть только если MoodTube реально шлёт moodtube:progress —
         // иначе честнее не показывать её вовсе, чем держать вечные «0:00 / 0:00».
@@ -2554,6 +1657,8 @@ sketch or construction lines.`,
         } else {
             $bar.hide();
         }
+        // Нижней стопке нужно знать, виден ли плеер: от этого зависит отступ у содержимого вкладок
+        $('#nova-panel-container').toggleClass('nova-has-player', $bar.css('display') !== 'none');
         syncMusicCardsUI();
     }
 
@@ -2578,44 +1683,20 @@ sketch or construction lines.`,
     // сейчас играет в MoodTube, жмак ставит на паузу/снимает с неё, иначе — запускает
     // немедленно. syncMusicCardsUI подхватывает ВСЕ такие карточки одинаково, включая
     // те, что внутри модалки — отдельного кода под неё не нужно.
+    const markup = createMarkup({ t, formatMoney: (amount, currency) => formatMoney(amount, currency), getDMTheme: id => getDMTheme(id),
+        pluralVotes: n => pluralUi(n, { ru: ['голос', 'голоса', 'голосов'], en: ['vote', 'votes'] }) });
+    const renderPoll = item => markup.renderPoll(item?.poll);
+
     function renderTrackCardMarkup(tracks, note) {
-        const isNowPlaying = moodTubeIsPlaying && musicShareIsNowPlaying(tracks);
-        const curText = isNowPlaying ? formatMoodTubeTime(moodTubeProgress.currentTime) : '0:00';
-        const totText = isNowPlaying ? formatMoodTubeTime(moodTubeProgress.duration) : '0:00';
-        const pct = isNowPlaying && moodTubeProgress.duration > 0
-            ? Math.min(100, (moodTubeProgress.currentTime / moodTubeProgress.duration) * 100)
-            : 0;
-        return `
-            <div class="nova-music-card ${isNowPlaying ? 'playing' : ''}" data-tracks="${escapeHtml(JSON.stringify(tracks))}">
-                <div class="nova-music-play" title="${t('Слушать через MoodTube')}">
-                    <i class="fa-solid ${isNowPlaying ? 'fa-pause' : 'fa-play'}"></i>
-                </div>
-                <div class="nova-music-info">
-                    ${tracks.map(t => `<div class="nova-music-track">${escapeHtml(t)}</div>`).join('')}
-                    ${note ? `<div class="nova-music-note">${escapeHtml(note)}</div>` : ''}
-                    <div class="nova-music-progress-row">
-                        <span class="nova-mt-time nova-mt-time-current">${curText}</span>
-                        <div class="nova-mt-progress-track"><div class="nova-mt-progress-fill" style="width:${pct}%"></div></div>
-                        <span class="nova-mt-time nova-mt-time-total">${totText}</span>
-                    </div>
-                </div>
-            </div>
-        `;
+        const playing = moodTubeIsPlaying && musicShareIsNowPlaying(tracks)
+            ? { currentTime: moodTubeProgress.currentTime, duration: moodTubeProgress.duration }
+            : null;
+        return markup.renderTrackCardMarkup(tracks, note, playing);
     }
 
     // Именованный плейлист (5-20 треков) — квадратная плитка вместо широкой карточки;
     // список открывается модалкой по клику (см. openPlaylistModal/bindMusicShareEvents).
-    function renderPlaylistTile(share) {
-        return `
-            <div class="nova-playlist-tile" data-tracks="${escapeHtml(JSON.stringify(share.tracks))}" data-playlist-name="${escapeHtml(share.playlistName)}">
-                <i class="fa-solid fa-record-vinyl"></i>
-                <div class="nova-playlist-tile-info">
-                    <div class="nova-playlist-tile-name">${escapeHtml(share.playlistName)}</div>
-                    <div class="nova-playlist-tile-count">${share.tracks.length} ${share.tracks.length === 1 ? t('трек') : t('треков')}</div>
-                </div>
-            </div>
-        `;
-    }
+    const renderPlaylistTile = (share) => markup.renderPlaylistTile(share);
 
     // Карточка присланного трека/плейлиста — рисуется рядом с текстом поста/сообщения,
     // как и прикреплённая картинка. Именованный плейлист (playlistName заполнен) идёт
@@ -2891,185 +1972,6 @@ sketch or construction lines.`,
     }
 
     /**
-     * Рисует картинку по описанию от модели. Возвращает data URL.
-     * Три семейства эндпоинтов: OpenAI-совместимый (/v1/images/generations — DALL-E,
-     * FLUX, SD через прокси), Gemini (nano-banana) и Naistera (/api/generate).
-     */
-    /**
-     * Провайдер иногда отдаёт ссылку вместо картинки. Скачиваем и храним сами: внешняя
-     * ссылка в данных протухает и сдаёт ваш IP её владельцу при каждом показе.
-     */
-    async function providerImageToDataUrl(value) {
-        const src = String(value || '').trim();
-        if (src.startsWith('data:image/')) return src;
-        if (!/^https?:\/\//i.test(src)) throw new Error('Провайдер вернул не картинку');
-        let res;
-        try {
-            res = await fetch(src);
-        } catch (e) {
-            throw new Error('Провайдер вернул ссылку, а скачать её не удалось (сеть или CORS)');
-        }
-        if (!res.ok) throw new Error(`Ссылку от провайдера не скачать: ${res.status}`);
-        const blob = await res.blob();
-        if (!/^image\//.test(blob.type)) throw new Error('По ссылке от провайдера не картинка');
-        return await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onerror = () => reject(new Error('Не удалось прочитать картинку'));
-            reader.onload = () => resolve(String(reader.result));
-            reader.readAsDataURL(blob);
-        });
-    }
-
-    async function generateNovaImage(prompt, profile, references = [], opts = null) {
-        let text = String(prompt || '').trim();
-        if (!text) throw new Error('Пустое описание картинки');
-        if (!profile) throw new Error('Не выбран профиль подключения для картинок');
-
-        const endpoint = String(profile.endpoint || '').trim().replace(/\/+$/, '');
-        if (!endpoint) throw new Error(`У профиля «${profile.name}» не заполнен эндпоинт`);
-        if (!isAllowedImageEndpoint(endpoint)) throw new Error('Эндпоинт должен быть https:// (http — только для своей сети)');
-        const apiKey = String(profile.apiKey || '').trim();
-        const model = String(profile.model || '').trim();
-        if (!model) throw new Error(`У профиля «${profile.name}» не выбрана модель`);
-
-        // Модель заполняет поле "style" в теге как хочет (иногда пусто, иногда своим
-        // текстом) — но в запрос всегда уходит стиль из настроек, её значение им
-        // заменяется. Раньше непустое поле модели вытесняло выбранный стиль, и он
-        // применялся «через раз».
-        const styleText = String(getActiveImageStyle()?.style || '').trim();
-        if (styleText) {
-            // Стиль модели заменяем и там, где она продублировала его в самом промпте, —
-            // но только когда он стоит отдельным фрагментом между знаками препинания
-            // (иначе вырезка посреди предложения его бы сломала)
-            const modelStyle = String(opts?.style || '').trim();
-            if (modelStyle.length >= 6 && modelStyle.toLowerCase() !== styleText.toLowerCase()) {
-                const esc = modelStyle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-                const cleaned = text
-                    .replace(new RegExp(`(^|[,.;\\n(\\[])\\s*(?:style\\s*:\\s*)?${esc}\\s*(?=[,.;\\n)\\]]|$)`, 'gi'), '$1')
-                    .replace(/([,;])\s*[,;]+/g, '$1')
-                    .replace(/^[\s,;.]+/, '')
-                    .replace(/\s{2,}/g, ' ')
-                    .trim();
-                if (cleaned) text = cleaned;
-            }
-            // Точный текст из настроек, один раз: если он уже стоит в промпте слово
-            // в слово, второй раз не добавляем
-            if (!text.includes(styleText)) text = `[Style: ${styleText}] ${text}`;
-        }
-
-        // Кадр (соотношение сторон) выбирает модель под конкретное фото — вертикальное
-        // селфи и горизонтальный вид требуют разного, а угадать заранее нельзя.
-        // Настройка профиля тут — только запасной вариант, если модель кадр не назвала.
-        const aspect = NOVA_ASPECT_RATIOS.includes(opts?.aspect_ratio)
-            ? opts.aspect_ratio
-            : (NOVA_ASPECT_RATIOS.includes(profile.aspect_ratio) ? profile.aspect_ratio : '1:1');
-
-        // Разрешение (1K/2K/4K) — наоборот, вопрос цены и качества, а не кадра.
-        // Настройка профиля здесь ПРИНУДИТЕЛЬНАЯ и перебивает то, что попросила модель —
-        // как forceImageSize в sillyimages. Иначе модель то и дело просит 1K, а профиль
-        // настроен на 2K впустую.
-        const imageSize = ['1K', '2K', '4K'].includes(profile.image_size)
-            ? profile.image_size
-            : (['1K', '2K', '4K'].includes(opts?.image_size) ? opts.image_size : '1K');
-
-        if (profile.apiType === 'naistera') {
-            // Формат naistera.org: свой путь, свой конверт ответа, референсы —
-            // готовыми data URL, а не голым base64, как у Gemini
-            const url = endpoint.endsWith('/api/generate') ? endpoint : `${endpoint}/api/generate`;
-            const body = {
-                prompt: references.length ? `${NOVA_REF_INSTRUCTION}\n\n${text}` : text,
-                aspect_ratio: aspect,
-                model,
-            };
-            if (references.length) {
-                body.reference_images = references
-                    .slice(0, NOVA_MAX_REFERENCES)
-                    .map(b64 => (b64.startsWith('data:') ? b64 : `data:image/jpeg;base64,${b64}`));
-            }
-
-            const res = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-                body: JSON.stringify(body),
-            });
-            if (!res.ok) throw new Error(await imageApiErrorText(res));
-
-            const data = await res.json().catch(() => null);
-            if (!data?.data_url) throw new Error('Naistera не вернула картинку (нет data_url)');
-            return await providerImageToDataUrl(data.data_url);
-        }
-
-        if (profile.apiType === 'gemini') {
-
-            // Референсы идут ПЕРЕД текстом: модель должна сначала увидеть лица,
-            // а потом прочитать, что с ними делать
-            const parts = references
-                .slice(0, NOVA_MAX_REFERENCES)
-                .map(b64 => ({ inlineData: { mimeType: 'image/jpeg', data: b64 } }));
-            parts.push({ text: references.length ? `${NOVA_REF_INSTRUCTION}\n\n${text}` : text });
-
-            const res = await fetch(`${endpoint}/v1beta/models/${model}:generateContent`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${apiKey}`,
-                    // Прокси перед Gemini ждут ключ именно в этом заголовке
-                    'x-goog-api-key': apiKey,
-                },
-                body: JSON.stringify({
-                    contents: [{ role: 'user', parts }],
-                    generationConfig: {
-                        responseModalities: ['TEXT', 'IMAGE'],
-                        imageConfig: { aspectRatio: aspect, imageSize },
-                    },
-                }),
-            });
-            if (!res.ok) throw new Error(await imageApiErrorText(res));
-
-            const data = await res.json();
-            const replyParts = data?.candidates?.[0]?.content?.parts || [];
-            for (const part of replyParts) {
-                const inline = part.inlineData || part.inline_data;
-                if (inline?.data) {
-                    return `data:${inline.mimeType || inline.mime_type || 'image/png'};base64,${inline.data}`;
-                }
-            }
-            throw new Error('В ответе нет картинки');
-        }
-
-        // OpenAI-совместимый: размер выводим из соотношения, выбранного в теге
-        const size = aspectToOpenAISize(aspect);
-        const res = await fetch(`${endpoint}/v1/images/generations`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-            body: JSON.stringify({ model, prompt: text, n: 1, size, response_format: 'b64_json' }),
-        });
-        if (!res.ok) throw new Error(await imageApiErrorText(res));
-
-        const data = await res.json();
-        const first = (data?.data || [])[0];
-        if (first?.b64_json) return `data:image/png;base64,${first.b64_json}`;
-        // Часть провайдеров игнорирует response_format и отдаёт ссылку
-        if (first?.url) return await providerImageToDataUrl(first.url);
-        throw new Error('В ответе нет картинки');
-    }
-
-    /**
-     * Текст ошибки от провайдера как есть — свои формулировки тут только мешают.
-     * Раньше резалось до 300 символов, но у 429 частенько самое важное (сколько
-     * ждать, в чём именно лимит) лежит как раз в хвосте длинного сообщения.
-     */
-    async function imageApiErrorText(res) {
-        let detail = '';
-        try {
-            const body = await res.text();
-            const parsed = tryParseJson(body);
-            detail = parsed?.error?.message || parsed?.message || body;
-        } catch { /* тело уже прочитано или его нет */ }
-        return `${res.status} ${String(detail || res.statusText)}`;
-    }
-
-    /**
      * Проходит по свежесозданным постам или сообщениям, у которых модель попросила фото,
      * и дорисовывает их. Бюджет режется здесь, а не в промпте: модель регулярно просит
      * больше, чем разрешено, и без потолка одна генерация ленты стоила бы как десять.
@@ -3125,12 +2027,7 @@ sketch or construction lines.`,
             item.imageQueueTotal = targets.length;
         });
 
-        const profile = getActiveImageProfile();
         let done = 0;
-
-        // Референсы поддерживает только Gemini: у OpenAI-эндпоинта /v1/images/generations
-        // картинку в запрос не приложить
-        const useRefs = profile.apiType === 'gemini' || profile.apiType === 'naistera';
 
         for (const item of targets) {
             item.imageQueueActive = true;
@@ -3140,9 +2037,7 @@ sketch or construction lines.`,
             if (onProgress) onProgress(done, targets.length, null);
             const prompt = String(item.image_prompt || '').trim();
             try {
-                const author = item.handle || item.sender_handle || '';
-                const refs = useRefs ? await prepareReferences(matchReferences(author, prompt)) : [];
-                const dataUrl = await generateNovaImage(prompt, profile, refs, item.image_opts);
+                const dataUrl = await drawShot(prompt, item.image_opts);
                 // Ссылку от провайдера не сохраняем локально: она протухнет через час-другой,
                 // а пост останется в ленте навсегда
                 const uploaded = await uploadNovaImageWithThumbnail(dataUrl);
@@ -3196,696 +2091,28 @@ sketch or construction lines.`,
         return done;
     }
 
-    // Ключи модели в настройках Chat Completion — почти везде `${source}_model`
-    const SOURCE_MODEL_KEYS = { makersuite: 'google_model' };
 
-    function getSourceModel(ctx, source) {
-        if (!source) return '';
-        const settings = ctx?.chatCompletionSettings || {};
-        return settings[SOURCE_MODEL_KEYS[source] || `${source}_model`] || '';
-    }
 
-    /**
-     * Поля payload, которые определяют, КУДА и КАК уходит запрос (эндпоинт, регион, режим авторизации,
-     * заголовки прокси). Таверна собирает их в createGenerationParameters по chat_completion_source
-     * ИЗ ПРЕСЕТА профиля, а не из самого профиля (см. presetToGeneratePayload в custom-request.js).
-     * Пресет — это снимок на момент сохранения: если он от другого источника или устарел, часть полей
-     * не добавится вовсе, а часть приедет со старыми значениями (классика — vertexai_region us-central1).
-     * Поэтому берём их из ЖИВЫХ настроек Chat Completion Таверны и кладём в overridePayload —
-     * он мержится последним и перебивает пресет.
-     * Ключ — имя поля в payload, значение — имя настройки в chatCompletionSettings (oai_settings).
-     */
-    const CONNECTION_FIELDS_BY_SOURCE = {
-        vertexai: {
-            vertexai_auth_mode: 'vertexai_auth_mode',
-            vertexai_region: 'vertexai_region',
-            vertexai_express_project_id: 'vertexai_express_project_id',
-            use_sysprompt: 'use_sysprompt',
-        },
-        makersuite: { use_sysprompt: 'use_sysprompt' },
-        claude: { use_sysprompt: 'use_sysprompt' },
-        custom: {
-            custom_url: 'custom_url',
-            custom_include_body: 'custom_include_body',
-            custom_exclude_body: 'custom_exclude_body',
-            custom_include_headers: 'custom_include_headers',
-        },
-        zai: { zai_endpoint: 'zai_endpoint' },
-        siliconflow: { siliconflow_endpoint: 'siliconflow_endpoint' },
-        azure_openai: {
-            azure_base_url: 'azure_base_url',
-            azure_deployment_name: 'azure_deployment_name',
-            azure_api_version: 'azure_api_version',
-        },
-        // У OpenRouter имена в payload не совпадают с именами настроек
-        openrouter: {
-            provider: 'openrouter_providers',
-            quantizations: 'openrouter_quantizations',
-            allow_fallbacks: 'openrouter_allow_fallbacks',
-            middleout: 'openrouter_middleout',
-            use_fallback: 'openrouter_use_fallback',
-        },
-    };
+    // Сам вызов — в lib/call-ai.js; внешние зависимости передаём отсюда
+    const callAI = createCallAI({
+        generateRaw, toastr, t, describeApiError,
+        getContext: () => (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null),
+        getProxies: () => tavernOpenAI.proxies,
+        getSecretState: () => tavernSecrets.secret_state,
+    });
 
-    // В какое поле payload ложится `api-url` профиля. Профиль важнее живой настройки:
-    // он переопределяет её осознанно (см. setApiUrlCallback в slash-commands.js).
-    const PROFILE_URL_FIELD_BY_SOURCE = {
-        custom: 'custom_url',
-        vertexai: 'vertexai_region',
-        zai: 'zai_endpoint',
-        siliconflow: 'siliconflow_endpoint',
-    };
-
-    // Регион Vertex и алиасы эндпоинтов — не URL, слэши там резать нельзя
-    const URL_LIKE_FIELDS = ['custom_url'];
-
-    /**
-     * Приоритет: профиль → живые настройки Таверны → пресет профиля.
-     * @returns {Record<string, any>} поля для overridePayload
-     */
-    function buildConnectionOverrides(ctx, profile, source) {
-        const payload = {};
-        if (!source) return payload;
-
-        const settings = ctx?.chatCompletionSettings || {};
-        const fields = CONNECTION_FIELDS_BY_SOURCE[source] || {};
-        for (const [payloadKey, settingKey] of Object.entries(fields)) {
-            const value = settings[settingKey];
-            if (value === undefined || value === null || value === '') continue;
-            payload[payloadKey] = value;
-        }
-
-        const profileUrl = profile?.['api-url'];
-        const urlField = PROFILE_URL_FIELD_BY_SOURCE[source];
-        if (profileUrl && urlField) {
-            const trimmed = String(profileUrl).trim();
-            payload[urlField] = URL_LIKE_FIELDS.includes(urlField) ? trimmed.replace(/\/+$/, '') : trimmed;
-        }
-
-        // Прокси-пресет профиля разруливает сама Таверна (ConnectionManagerRequestService).
-        // Но если у профиля прокси нет, из пресета может протечь чужой reverse_proxy — гасим его живым значением.
-        if (!profile?.proxy) {
-            payload.reverse_proxy = settings.reverse_proxy || '';
-            payload.proxy_password = settings.proxy_password || '';
-        }
-
-        // Заголовки провайдера хранятся в самом профиле, в настройках Таверны их нет
-        const rawHeaders = profile?.['custom-provider-headers'];
-        if (rawHeaders) {
-            const parsedHeaders = {};
-            for (const line of String(rawHeaders).split('\n')) {
-                const separatorIdx = line.indexOf(':');
-                if (separatorIdx === -1) continue;
-                const key = line.slice(0, separatorIdx).trim();
-                if (key) parsedHeaders[key] = line.slice(separatorIdx + 1).trim();
-            }
-            if (Object.keys(parsedHeaders).length > 0) payload.custom_provider_headers = parsedHeaders;
-        }
-
-        if (profile?.['prompt-post-processing']) {
-            payload.custom_prompt_post_processing = profile['prompt-post-processing'];
-        }
-
-        return payload;
-    }
-
-    // Словарь Таверны (REASONING_EFFORT в prompt-converters.js) плюс наши 'inherit' и 'disabled'
-    const REASONING_EFFORT_VALUES = ['inherit', 'disabled', 'auto', 'min', 'low', 'medium', 'high', 'max'];
-
-    /**
-     * Единого значения «выключить рассуждения» в Таверне нет — каждый бэкенд гасит их по-своему.
-     * Проверено по src/endpoints/backends/chat-completions.js и src/prompt-converters.js.
-     */
-    const REASONING_OFF_BY_SOURCE = {
-        // calculateGoogleBudgetTokens: 'min' → thinkingBudget 0
-        makersuite: 'min',
-        vertexai: 'min',
-        // calculateClaudeBudgetTokens: 'auto' → null, и блок thinking в запрос вообще не попадает.
-        // Любое другое значение включает мышление минимум на 1024 токена.
-        claude: 'auto',
-        // reasoning.effort = 'none' в связке с reasoning.exclude = true
-        openrouter: 'none',
-    };
-
-    /**
-     * Для остальных источников выключателя нет: OpenAI-моделям ST превратит 'min' в 'minimal'
-     * (OPENAI_REASONING_EFFORT_MAP), а Moonshot и Z.AI гасятся одним include_reasoning: false.
-     */
-    const REASONING_OFF_FALLBACK = 'min';
-
-    function normalizeReasoningEffort(effort) {
-        const value = String(effort ?? '').trim();
-        if (value === '0') return 'disabled';
-        return REASONING_EFFORT_VALUES.includes(value) ? value : NOVA_GEN_DEFAULTS.thinking_budget;
-    }
-
-    /**
-     * Собирает поля payload для настройки «Рассуждения (Thinking)» — как в ext-blocks:
-     * значение уходит СЫРЫМ, без клиентского ремаппинга. Ремаппинг из getReasoningEffort
-     * (openai.js) применяется только к настройкам пресета, а наш overridePayload идёт поверх.
-     *
-     * Ключевой момент: поле должно присутствовать ВСЕГДА. createRequestData в custom-request.js
-     * вычищает undefined ДО мержа с пресетом, поэтому «не передать reasoning_effort» означает
-     * не «оставить провайдеру по умолчанию», а «взять значение из пресета профиля» —
-     * именно поэтому настройка раньше не управляла ничем.
-     */
-    function buildReasoningPayload(effort, source) {
-        const value = normalizeReasoningEffort(effort);
-
-        // «Не вмешиваться» — NOVA не кладёт в payload ни одного поля про рассуждения.
-        // Решают пресет профиля и настройки Chat Completion, ровно как до появления этой настройки.
-        if (value === 'inherit') return {};
-
-        return {
-            reasoning_effort: value === 'disabled'
-                ? (REASONING_OFF_BY_SOURCE[source] ?? REASONING_OFF_FALLBACK)
-                : value,
-            // Сами рассуждения NOVA нигде не показывает, а в ответе они только жгут бюджет токенов
-            include_reasoning: false,
-        };
-    }
-
-    // Профиль соединения по сохранённому id (приоритет) или имени
-    function getSelectedConnectionProfile(ctx) {
-        const settings = ctx?.extensionSettings?.NOVA || {};
-        const profileName = settings.connection_profile || '';
-        const profileId = settings.connection_profile_id || '';
-        if (!profileName && !profileId) return null;
-
-        const profiles = ctx?.extensionSettings?.connectionManager?.profiles || [];
-        const profile = (profileId && profiles.find(p => p.id === profileId))
-            || profiles.find(p => p.name === profileName)
-            || profiles.find(p => p.id === profileName);
-
-        if (!profile) throw new Error(`Профиль '${profileName || profileId}' не найден. Выберите профиль заново в настройках NOVA.`);
-
-        // Профиль могли переименовать — подтягиваем актуальное имя
-        if (profile.name && profile.name !== profileName) {
-            ctx.extensionSettings.NOVA.connection_profile = profile.name;
-            ctx.saveSettingsDebounced?.();
-        }
-        return profile;
-    }
-
-    const warnedPresetMismatch = new Set();
-
-    /**
-     * Таверна собирает payload из пресета профиля, и все настройки конкретного провайдера
-     * (custom_include_headers у прокси, vertexai_auth_mode, провайдеры OpenRouter, top_k…)
-     * добавляются по полю chat_completion_source ИЗ ПРЕСЕТА, а не из профиля.
-     * Пресет от другого источника (или его отсутствие) — и половина payload теряется.
-     */
-    function warnIfPresetMismatched(ctx, profile, profileName, source) {
-        if (warnedPresetMismatch.has(profile.id)) return;
-        warnedPresetMismatch.add(profile.id);
-
-        if (!profile.preset) {
-            // Silently ignore missing presets to match DreamAlbum behavior
-            return;
-        }
-
-        const preset = ctx?.getPresetManager?.('openai')?.getCompletionPresetByName?.(profile.preset);
-        if (!preset) return;
-
-        if (preset.chat_completion_source && preset.chat_completion_source !== source) {
-            // Silently ignore preset mismatches
-        }
-    }
-
-    /**
-     * Главный API дёргается через generateRaw, который не принимает оверрайды payload,
-     * поэтому настройку «Рассуждения» временно проставляем прямо в настройки Chat Completion.
-     * @returns {() => void} функция отката
-     */
-    function applyMainApiReasoning(ctx, effort) {
-        const settings = ctx?.chatCompletionSettings;
-        // Text Completion не умеет reasoning_effort — там настройка неприменима
-        if (!settings || ctx.mainApi !== 'openai') return () => {};
-
-        const payload = buildReasoningPayload(effort, settings.chat_completion_source);
-        // «Не вмешиваться» — настройки Таверны не трогаем вообще
-        if (payload.reasoning_effort === undefined) return () => {};
-
-        const prevEffort = settings.reasoning_effort;
-        const prevShowThoughts = settings.show_thoughts;
-
-        // Здесь значение проходит через getReasoningEffort самой Таверны — сырое min/max она разберёт
-        settings.reasoning_effort = payload.reasoning_effort;
-        settings.show_thoughts = payload.include_reasoning;
-
-        return () => {
-            settings.reasoning_effort = prevEffort;
-            settings.show_thoughts = prevShowThoughts;
-        };
-    }
-
-    /**
-     * Дописывает пользовательскую инструкцию про размышления в конец промпта.
-     * Это единственный рычаг, который работает у ЛЮБОГО провайдера: reasoning_effort и
-     * include_reasoning Таверна для custom/прокси-источников наверх не передаёт вовсе.
-     * Не гарантия, а просьба — Gemini, Claude и DeepSeek её слушаются, reasoning-модели OpenAI почти нет.
-     */
-    function withThinkingHint(ctx, promptText) {
-        const settings = ctx?.extensionSettings?.NOVA || {};
-        const parts = [promptText];
-
-        // Чеклист размышлений имеет смысл только вместе с преднаполнением ответа:
-        // иначе модели велят закрыть блок, который она не начинала
-        if (settings.thinking_prompt_enabled && getStartReplyWith(ctx)) {
-            const plan = String(getGenSetting(ctx, 'thinking_prompt') || '').trim();
-            if (plan) parts.push(plan);
-        }
-
-        // По умолчанию включено — выключается только явным снятием галки
-        if (settings.thinking_hint_enabled !== false) {
-            const hint = String(getGenSetting(ctx, 'thinking_hint') || '').trim();
-            if (hint) parts.push(hint);
-        }
-
-        // В конец: инструкции ближе к концу промпта модели выполняют охотнее
-        return parts.join('\n\n');
-    }
-
-    /**
-     * Текст, которым преднаполняется ответ модели (аналог Start Reply With в Таверне).
-     * Модель продолжает с этого места, поэтому в content открывающий тег уже НЕ придёт —
-     * это учтено в stripReasoningBlocks.
-     */
-    function getStartReplyWith(ctx) {
-        const own = String(ctx?.extensionSettings?.NOVA?.start_reply_with || '').trim();
-        if (own) return own;
-
-        // Своё поле пустое — берём «Начинать ответ с» из Таверны (Advanced Formatting → Разное).
-        // Профильная команда /start-reply-with пишет в ту же настройку, так что здесь всегда
-        // актуальное значение, а не снимок из профиля.
-        return String(ctx?.powerUserSettings?.user_prompt_bias || '').trim();
-    }
-
-    // Преднаполнение = последнее assistant-сообщение, с которого модель продолжает.
-    // Картинки идут частями content — так их принимают vision-модели через OpenAI-совместимый формат.
-    function buildMessages(promptText, startReplyWith, images = []) {
-        const content = images.length
-            ? [{ type: 'text', text: promptText }, ...images.map(url => ({ type: 'image_url', image_url: { url } }))]
-            : promptText;
-
-        const messages = [{ role: 'user', content }];
-        if (startReplyWith) messages.push({ role: 'assistant', content: startReplyWith });
-        return messages;
-    }
-
-    /**
-     * Раскрывает макросы Таверны ({{user}}, {{getglobalvar::…}}, макросы других расширений).
-     * Главный API делает это сам внутри generateRaw, а запрос по профилю подключения
-     * (ConnectionManagerRequestService) макросы не трогает — иначе они уходили бы модели
-     * буквальным текстом. Сбой раскрытия не должен ронять генерацию.
-     */
-    function expandMacros(ctx, text) {
-        const source = String(text ?? '');
-        if (!source.includes('{{') || typeof ctx?.substituteParams !== 'function') return source;
-        try {
-            return ctx.substituteParams(source);
-        } catch (e) {
-            console.warn('[NOVA] Не удалось раскрыть макросы, промпт уходит как есть', e);
-            return source;
-        }
-    }
-
-    // Helper: Call AI without system prompts
-    async function callAI(rawPromptText, images = []) {
-        const visionImages = (Array.isArray(images) ? images : [images]).filter(Boolean);
-        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-        const maxTokensSetting = parseInt(getGenSetting(ctx, 'max_tokens')) || 0;
-        // 0 = «Авто»: не переопределяем, берём значение из пресета
-        const maxTokens = maxTokensSetting > 0 ? maxTokensSetting : undefined;
-        const reasoningEffort = getGenSetting(ctx, 'thinking_budget');
-        const promptText = withThinkingHint(ctx, rawPromptText);
-        const startReplyWith = getStartReplyWith(ctx);
-        const profile = getSelectedConnectionProfile(ctx);
-
-        if (!profile) {
-            console.log(`[NOVA] Using Tavern main API...`);
-            // generateRaw в этой версии ST не умеет картинки — предупреждаем, а не роняем генерацию
-            if (visionImages.length) {
-                toastr.warning(t('Изображение не отправлено модели: главный API это не поддерживает. Выберите профиль подключения.'), 'NOVA');
-            }
-            const restoreReasoning = applyMainApiReasoning(ctx, reasoningEffort);
-            try {
-                const result = await generateRaw({
-                    prompt: promptText,
-                    systemPrompt: '',
-                    quietToLoud: false,
-                    instructOverride: true,
-                    responseLength: maxTokens ?? null,
-                    trimNames: false,
-                    prefill: startReplyWith,
-                });
-                return extractTextFromResponse(result);
-            } catch (e) {
-                // Тост показывает вызывающий, иначе на каждый сбой всплывало по два уведомления.
-                // Текст пробрасываем как есть — контекст (главный API) остаётся в консоли.
-                console.error("[NOVA] generateRaw failed (главный API)", e);
-                throw new Error(describeApiError(e));
-            } finally {
-                restoreReasoning();
-            }
-        }
-
-        const profileName = profile.name || profile.id;
-        console.log(`[NOVA] Using Connection Profile: ${profileName}`);
-
-        if (!profile.api) throw new Error(`У профиля '${profileName}' не выбран API.`);
-
-        const profilePrompt = expandMacros(ctx, promptText);
-        const profilePrefill = expandMacros(ctx, startReplyWith);
-
-        const apiMap = ctx?.CONNECT_API_MAP?.[profile.api];
-        if (!apiMap) throw new Error(`Неизвестный тип API '${profile.api}' в профиле '${profileName}'.`);
-        const isChatCompletion = apiMap.selected === 'openai';
-
-        // Не блокируем генерацию — просто предупреждаем о типовых граблях профилей
-        if (isChatCompletion) warnIfPresetMismatched(ctx, profile, profileName, apiMap.source);
-
-        // Профиль хранит модель снимком. Если её там нет (профиль сохранён, когда модель не была
-        // выбрана, или 'model' в списке исключений), запрос уходит без поля model и провайдер
-        // отвечает 422 «model: Field required» — подставляем текущую модель того же источника.
-        let model = profile.model;
-        if (isChatCompletion && !model) {
-            model = getSourceModel(ctx, apiMap.source);
-            if (!model) {
-                throw new Error(`В профиле «${profileName}» не сохранена модель. Откройте Connection Profiles, выберите модель и пересохраните профиль (Update).`);
-            }
-            console.warn(`[NOVA] В профиле «${profileName}» нет модели — берём текущую модель источника ${apiMap.source}: ${model}`);
-        }
-
-        // Настройки рассуждений применимы только к chat completion
-        let overridePayload = isChatCompletion
-            ? { model, ...buildReasoningPayload(reasoningEffort, apiMap.source) }
-            : {};
-
-        // Настройки подключения — из живых настроек Таверны, а не из снимка в пресете профиля
-        if (isChatCompletion) {
-            Object.assign(overridePayload, buildConnectionOverrides(ctx, profile, apiMap.source));
-        }
-
-        const service = ctx?.ConnectionManagerRequestService;
-        if (service && typeof service.sendRequest === 'function' && profile.id) {
-            // Единый путь ST: сам разруливает CC/TC, пресет, инструкт-режим, прокси и URL профиля
-            let result;
-            try {
-                result = await service.sendRequest(
-                    profile.id,
-                    buildMessages(profilePrompt, profilePrefill, visionImages),
-                    maxTokens,
-                    { stream: false, extractData: true, includePreset: true, includeInstruct: true },
-                    overridePayload,
-                );
-            } catch (e) {
-                // ST оборачивает ошибку в 'API request failed' — достаём настоящую причину.
-                // Тост показывает вызывающий: раньше он всплывал и здесь, и там — по два на сбой.
-                // Профиль и модель пишем в консоль, а не в тост: в тосте должен быть только
-                // оригинальный текст ошибки от Таверны/провайдера.
-                console.error(`[NOVA] Connection profile request failed: профиль «${profileName}» (${apiMap.source || profile.api} / ${model || '—'})`, e);
-                throw new Error(describeApiError(e));
-            }
-            const text = extractTextFromResponse(result);
-            if (!text) throw new Error('Модель вернула пустой ответ. Обычно это фильтр провайдера или слишком маленький лимит токенов.');
-            return text;
-        }
-
-        // Фолбэк для старых версий SillyTavern без ConnectionManagerRequestService
-        if (!isChatCompletion) {
-            throw new Error(`Профиль '${profileName}' использует Text Completion, но эта версия SillyTavern не поддерживает такой запрос из расширения. Обновите SillyTavern или выберите Chat Completion профиль.`);
-        }
-
-        const generate_data = {
-            'messages': buildMessages(profilePrompt, profilePrefill, visionImages),
-            'model': model,
-            'temperature': 0.8,
-            'stream': false,
-            'chat_completion_source': apiMap.source || 'openai',
-            ...overridePayload,
-        };
-        if (maxTokens) generate_data['max_tokens'] = maxTokens;
-        // Пресета здесь нет вообще — поля подключения уже пришли из overridePayload
-
-        const headers = (typeof ctx.getRequestHeaders === 'function') ? ctx.getRequestHeaders() : { 'Content-Type': 'application/json' };
-        const res = await fetch('/api/backends/chat-completions/generate', {
-            method: 'POST',
-            headers: headers,
-            body: JSON.stringify(generate_data),
-        });
-        const aiResponse = await res.json().catch(() => null);
-        if (!res.ok || aiResponse?.error) {
-            // Тост здесь не показываем — его покажет вызывающий, иначе их будет два.
-            // Текст берём из тела ответа как есть, статус нужен, когда тела нет вообще.
-            const msg = aiResponse?.error?.message || res.statusText || `HTTP ${res.status}`;
-            throw new Error(msg);
-        }
-        const text = extractTextFromResponse(aiResponse);
-        if (!text) throw new Error('Модель вернула пустой ответ. Обычно это фильтр провайдера или слишком маленький лимит токенов.');
-        return text;
-    }
-
-    function tryParseJson(str) {
-        if (typeof str !== 'string') return null;
-        const trimmed = str.trim();
-        if (!trimmed) return null;
-        try {
-            return JSON.parse(trimmed);
-        } catch (e) { /* ignore */ }
-        try {
-            // Висящие запятые перед закрывающей скобкой — частый косяк моделей
-            return JSON.parse(trimmed.replace(/,\s*([}\]])/g, '$1'));
-        } catch (e) { /* ignore */ }
-        return null;
-    }
-
-    // Вырезаем первый сбалансированный JSON-объект/массив, игнорируя скобки внутри строк
-    function extractBalancedJson(text) {
-        const objIdx = text.indexOf('{');
-        const arrIdx = text.indexOf('[');
-        let openIdx;
-        if (objIdx === -1) openIdx = arrIdx;
-        else if (arrIdx === -1) openIdx = objIdx;
-        else openIdx = Math.min(objIdx, arrIdx);
-        if (openIdx === -1) return null;
-
-        const openChar = text[openIdx];
-        const closeChar = openChar === '{' ? '}' : ']';
-        let depth = 0;
-        let inString = false;
-        let escaped = false;
-
-        for (let i = openIdx; i < text.length; i++) {
-            const ch = text[i];
-            if (escaped) { escaped = false; continue; }
-            if (ch === '\\') { if (inString) escaped = true; continue; }
-            if (ch === '"') { inString = !inString; continue; }
-            if (inString) continue;
-            if (ch === openChar) depth++;
-            else if (ch === closeChar) {
-                depth--;
-                if (depth === 0) return text.slice(openIdx, i + 1);
-            }
-        }
-        return null;
-    }
-
-    // Модель упёрлась в лимит токенов и оборвала JSON на полуслове: обрезаем до последнего
-    // целого элемента и дозакрываем скобки, чтобы не терять всю генерацию целиком.
-    function repairTruncatedJson(text) {
-        const objIdx = text.indexOf('{');
-        const arrIdx = text.indexOf('[');
-        let start;
-        if (objIdx === -1) start = arrIdx;
-        else if (arrIdx === -1) start = objIdx;
-        else start = Math.min(objIdx, arrIdx);
-        if (start === -1) return null;
-
-        const stack = [];
-        let inString = false;
-        let escaped = false;
-        let safeCut = -1;
-        let safeStack = null;
-
-        for (let i = start; i < text.length; i++) {
-            const ch = text[i];
-            if (escaped) { escaped = false; continue; }
-            if (ch === '\\') { if (inString) escaped = true; continue; }
-            if (ch === '"') { inString = !inString; continue; }
-            if (inString) continue;
-
-            if (ch === '{' || ch === '[') {
-                stack.push(ch === '{' ? '}' : ']');
-            } else if (ch === '}' || ch === ']') {
-                stack.pop();
-                if (stack.length === 0) return null; // структура целая — чинить нечего
-                // Точка, в которой закончился очередной вложенный элемент: отсюда можно резать
-                safeCut = i + 1;
-                safeStack = stack.slice();
-            }
-        }
-
-        if (!stack.length || safeCut === -1) return null;
-
-        const head = text.slice(start, safeCut).replace(/,\s*$/, '');
-        return head + safeStack.reverse().join('');
-    }
-
-    function escapeRegex(value) {
-        return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-
-    // Наши скрытые теги (data-nova-relationship, data-nova-music, data-iig-instruction
-    // и т.д.) несут JSON в одинарных кавычках вида ='{"key":"value"}' — но сама эта строка
-    // живёт ВНУТРИ JSON-строки "messages":[...]. Модель почти никогда не экранирует
-    // вложенные двойные кавычки (\"), из-за чего внешний JSON.parse разваливается ещё до
-    // того, как мы вообще добираемся до разбора самого тега. Правим это заранее в сыром
-    // тексте ответа — надёжнее, чем рассчитывать, что промпт заставит модель делать
-    // двойное экранирование правильно.
-    function escapeNestedTagQuotes(text) {
-        return text.replace(/='\{[^}]*\}'/g, span => {
-            const inner = span.slice(2, -1);
-            return "='" + inner.replace(/(?<!\\)"/g, '\\"') + "'";
-        });
-    }
-
-    // Модель иногда переусердствует с экранированием — чаще всего апостроф как \'
-    // (например в "I'm Drowning"), но не только. \' НЕ валидный JSON escape
-    // (разрешены только \" \\ \/ \b \f \n \r \t \uXXXX), и JSON.parse падает на
-    // этом месте целиком, теряя весь ответ.
-    // Узкий фикс вида text.replace(/\\'/g, "'") тут в лоб не работает: если перед
-    // апострофом стоят ДВЕ настоящих backslash (\\' — валидная пара \\ + голый
-    // апостроф, экранировать нечего), такая замена СЛОМАЕТ уже валидный JSON,
-    // просто убрав не тот backslash. Вместо угадывания конкретных символов идём
-    // по каждой паре backslash+следующий_символ и убираем backslash только если
-    // следующий символ НЕ входит в легальный набор JSON escape — тогда валидные
-    // \" \\ \n и т.д. остаются нетронутыми при любой вложенности.
-    const VALID_JSON_ESCAPE_CHARS = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u']);
-    function fixInvalidEscapes(text) {
-        return text.replace(/\\(.)/gs, (match, ch) => (VALID_JSON_ESCAPE_CHARS.has(ch) ? match : ch));
-    }
-
-    const DEFAULT_REASONING_TAGS = [
-        ['<think>', '</think>'],
-        ['<thinking>', '</thinking>'],
-        ['<reasoning>', '</reasoning>'],
-    ];
-
-    /**
-     * Вырезает размышления, написанные прямо в тексте ответа.
-     * Первым идёт Reasoning Template пользователя из Advanced Formatting — теги там могут быть любыми.
-     */
-    /**
-     * Пары тегов, по которым режем размышления. Порядок приоритета:
-     * свои настройки NOVA → шаблон рассуждений Таверны → общеизвестные теги.
-     * Как и в Таверне, пара учитывается только если заполнены ОБА поля.
-     */
-    function getReasoningTagPairs(ctx) {
-        const settings = ctx?.extensionSettings?.NOVA || {};
-        const pairs = [];
-
-        const ownPrefix = String(settings.reasoning_prefix ?? NOVA_GEN_DEFAULTS.reasoning_prefix).trim();
-        const ownSuffix = String(settings.reasoning_suffix ?? NOVA_GEN_DEFAULTS.reasoning_suffix).trim();
-        if (ownPrefix && ownSuffix) pairs.push([ownPrefix, ownSuffix]);
-
-        const template = ctx?.powerUserSettings?.reasoning;
-        if (template?.prefix && template?.suffix) pairs.push([template.prefix, template.suffix]);
-
-        pairs.push(...DEFAULT_REASONING_TAGS);
-
-        const seen = new Set();
-        return pairs.filter(([prefix, suffix]) => {
-            const key = `${prefix}::${suffix}`.toLowerCase();
-            if (seen.has(key)) return false;
-            seen.add(key);
-            return true;
-        });
-    }
+    // Разбор ответа — в lib/model-json.js; контекст Таверны и тост подставляем отсюда
+    const getStContext = () => (typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null);
 
     function stripReasoningBlocks(text) {
-        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-        const settings = ctx?.extensionSettings?.NOVA || {};
-
-        // Авто-парсинг, как в Таверне: выключен — текст уходит в разбор как есть
-        if (settings.reasoning_auto_parse === false) return String(text).trim();
-
-        const pairs = getReasoningTagPairs(ctx);
-
-        let result = String(text);
-
-        // Мы сами преднаполнили ответ открывающим тегом, значит настоящий ответ начинается
-        // только ПОСЛЕ закрывающего. Нет закрывающего — модель не доехала дальше размышлений,
-        // и всё, что пришло, это черновик. Отдавать его парсеру нельзя.
-        const prefill = getStartReplyWith(ctx);
-        if (prefill) {
-            const suffix = pairs.find(([prefix]) => prefix.toLowerCase() === prefill.toLowerCase())?.[1];
-            if (suffix && !result.toLowerCase().includes(suffix.toLowerCase())) {
-                console.warn('[NOVA] Ответ оборвался внутри размышлений — закрывающего тега нет, ответа тоже.');
-                return '';
-            }
-        }
-        for (const [prefix, suffix] of pairs) {
-            result = result.replace(
-                new RegExp(`${escapeRegex(prefix)}[\\s\\S]*?${escapeRegex(suffix)}`, 'gi'),
-                '',
-            );
-
-            // Ответ преднаполнен открывающим тегом («Начинать ответ с»): в content он не приходит,
-            // модель продолжает с него — поэтому остаётся осиротевший закрывающий тег.
-            // Всё до него включительно и есть размышления.
-            let lower = result.toLowerCase();
-            const orphanCloseIdx = lower.indexOf(suffix.toLowerCase());
-            if (orphanCloseIdx !== -1) {
-                result = result.slice(orphanCloseIdx + suffix.length);
-                lower = result.toLowerCase();
-            }
-
-            // Ответ оборвался ВНУТРИ размышлений — закрывающего тега нет, и регулярка выше промахнулась.
-            // Без этого черновик JSON из размышлений уезжает в парсер вместо настоящего ответа.
-            const openIdx = lower.indexOf(prefix.toLowerCase());
-            if (openIdx !== -1) {
-                console.warn('[NOVA] Ответ оборвался внутри размышлений — отбрасываем незакрытый блок.');
-                result = result.slice(0, openIdx);
-            }
-        }
-        return result.trim();
+        return stripReasoningBlocksCore(text, getStContext());
     }
 
-    // Helper: Safely parse JSON from markdown
     function parseJSONFromText(input) {
-        const text = typeof input === 'string' ? input : extractTextFromResponse(input);
-        if (!text) {
-            console.error("[NOVA] Empty AI response, nothing to parse:", input);
-            return null;
-        }
-
-        const cleaned = escapeNestedTagQuotes(fixInvalidEscapes(stripReasoningBlocks(text)));
-
-        const candidates = [];
-        const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-        if (fenced) candidates.push(fenced[1]);
-        candidates.push(cleaned);
-        const balanced = extractBalancedJson(cleaned);
-        if (balanced) candidates.push(balanced);
-
-        for (const candidate of candidates) {
-            const parsed = tryParseJson(candidate);
-            if (parsed && typeof parsed === 'object') return parsed;
-        }
-
-        const repaired = repairTruncatedJson(cleaned);
-        if (repaired) {
-            const parsed = tryParseJson(repaired);
-            if (parsed && typeof parsed === 'object') {
-                console.warn('[NOVA] Ответ оборвался (лимит токенов) — восстановлена усечённая часть JSON.');
-                toastr.warning(t('Ответ модели оборвался по лимиту токенов — часть постов потеряна. Увеличьте лимит или снизьте «Рассуждения».'), 'NOVA');
-                return parsed;
-            }
-        }
-
-        console.error("[NOVA] Failed to parse JSON from AI response:", text);
-        return null;
+        return parseJSONFromTextCore(input, {
+            ctx: getStContext(),
+            onTruncated: () => toastr.warning(t('Ответ модели оборвался по лимиту токенов — часть постов потеряна. Увеличьте лимит или снизьте «Рассуждения».'), 'NOVA'),
+        });
     }
 
     /**
@@ -3906,20 +2133,6 @@ sketch or construction lines.`,
         if (data && isValid(data)) return data;
         console.error('[NOVA] Модель вернула невалидный JSON:', responseText);
         throw new Error(errorMessage);
-    }
-
-    function transliterate(text) {
-        const ru = {
-            'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 
-            'е': 'e', 'ё': 'e', 'ж': 'zh', 'з': 'z', 'и': 'i', 
-            'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm', 'н': 'n', 
-            'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 
-            'у': 'u', 'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 
-            'ш': 'sh', 'щ': 'shch', 'ъ': '', 'ы': 'y', 'ь': '', 
-            'э': 'e', 'ю': 'yu', 'я': 'ya'
-        };
-        const result = text.toLowerCase().split('').map(char => ru[char] || char).join('').replace(/[^a-z0-9_]/g, '');
-        return result.length > 0 ? result : 'user_' + Math.floor(Math.random() * 1000);
     }
 
     /**
@@ -4111,36 +2324,15 @@ sketch or construction lines.`,
 
     const NOVA_IMAGE_FOLDER = 'NOVA';
     const NOVA_THUMB_FOLDER = 'NOVA_thumbs';
-    const NOVA_FILE_RE = /user\/images\/NOVA(?:_thumbs)?\/[^\s"'<>)?#]+/g;
     // Свежие файлы уборка не трогает: их могли только что загрузить, а ссылку
     // ещё не успели записать (идёт генерация, сохраняется стикерпак)
     const NOVA_FRESH_FILE_MS = 10 * 60 * 1000;
-
-    function collectNovaFilePaths(value) {
-        const out = new Set();
-        const seen = new WeakSet();
-        (function walk(v) {
-            if (typeof v === 'string') {
-                (v.match(NOVA_FILE_RE) || []).forEach(p => { if (isNovaFilePath(p)) out.add(p); });
-                return;
-            }
-            if (!v || typeof v !== 'object' || seen.has(v)) return;
-            seen.add(v);
-            (Array.isArray(v) ? v : Object.values(v)).forEach(walk);
-        })(value);
-        return out;
-    }
 
     function novaReferencesJson() {
         const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         return JSON.stringify(ctx?.extensionSettings?.NOVA || {});
     }
 
-    /** Только прямые файлы в user/images/NOVA и NOVA_thumbs, без «..» и подпапок. */
-    function isNovaFilePath(path) {
-        const s = String(path || '');
-        return /^user\/images\/NOVA(?:_thumbs)?\/[^/\\]+$/.test(s) && !s.includes('..') && !s.includes('%');
-    }
 
     async function deleteNovaFile(path) {
         if (!isNovaFilePath(path)) throw new Error('Недопустимый путь картинки');
@@ -4267,7 +2459,9 @@ sketch or construction lines.`,
             }
         };
         let deleted = 0;
-        for (const path of unused) if (await remove(path)) deleted++;
+        // Пока окно было открыто, картинку могли снова поставить в пост
+        const refs = novaReferencesJson();
+        for (const path of unused) if (!refs.includes(path) && await remove(path)) deleted++;
         // Старые копии перенесённых превью
         for (const path of pathMap.keys()) await remove(path);
         return { deleted, moved: pathMap.size };
@@ -4316,17 +2510,15 @@ sketch or construction lines.`,
         const thumbFallback = item.thumbnail && item.thumbnail !== item.image
             ? `data-full="${escapeHtml(item.image)}"`
             : '';
-        const imgTag = `<img class="nova-attached-image" src="${escapeHtml(item.thumbnail || item.image)}" loading="lazy" style="${item.imageRegenerating ? '' : extraStyle}" ${dataAttrs} ${thumbFallback}>`;
+        const src = escapeHtml(item.thumbnail || item.image);
 
-        // Перегенерация СУЩЕСТВУЮЩЕЙ картинки (🔄/✏️ во вьюере) не трогает
-        // imagePending — старое изображение никуда не девается, пока не придёт
-        // новое. Без этого значка фон (лента/тред), если из него уйти во время
-        // перегенерации, выглядел так, будто вообще ничего не происходит.
-        if (!item.imageRegenerating) return imgTag;
-        return `<div class="nova-attached-image-wrap" style="${extraStyle}">
-            ${imgTag}
-            <div class="nova-image-regenerating-badge" title="${t('Генерируется новая версия')}"><i class="fa-solid fa-spinner fa-spin"></i></div>
-        </div>`;
+        // Превью: высокие фото обрезаны до 3:4 (style.css), целиком — во вьюере.
+        // Перегенерация СУЩЕСТВУЮЩЕЙ картинки (🔄/✏️ во вьюере) не трогает imagePending:
+        // старое изображение остаётся, пока не придёт новое, и о работе говорит только значок.
+        return `<div class="nova-photo-frame ${type}" style="${extraStyle}"><div class="nova-photo">
+            <img class="nova-attached-image" src="${src}" loading="lazy" ${dataAttrs} ${thumbFallback}>
+            ${item.imageRegenerating ? `<div class="nova-image-regenerating-badge" title="${t('Генерируется новая версия')}"><i class="fa-solid fa-spinner fa-spin"></i></div>` : ''}
+        </div></div>`;
     }
 
     /** Достаёт настоящий пост/ответ/DM-сообщение по координатам из data-атрибутов
@@ -4389,6 +2581,7 @@ sketch or construction lines.`,
 
     $(document).on('click', '.nova-attached-image', function(e) {
         if ($(this).closest('.nova-gallery-item').length) return; // Галерея обрабатывает сама
+        if (feedSelectMode && $(this).closest('.nova-feed-post').length) return; // Тап отмечает пост
         window.novaOpenImageViewer(this);
     });
 
@@ -4466,7 +2659,7 @@ sketch or construction lines.`,
         const item = resolveRenderedItem($el.data('type'), $el.data('findex'), $el.data('rpath'), $el.data('mindex'));
         if (item) retryFailedImage(item);
     });
-    const pendingImages = { post: null, dm: null };
+    const pendingImages = { dm: null };
 
     async function attachPendingImage(slot, file, previewSelector) {
         if (!file) return;
@@ -4486,87 +2679,9 @@ sketch or construction lines.`,
 
     function clearPendingImage(slot) {
         pendingImages[slot] = null;
-        const selector = slot === 'post' ? '#nova-create-post-image-preview' : '#nova-dm-image-preview';
-        $(selector).hide().find('img').attr('src', '');
+        $('#nova-dm-image-preview').hide().find('img').attr('src', '');
     }
 
-    /** Экранирование для вставки текста в атрибут или в тело тега. */
-    function escapeHtml(value) {
-        return String(value ?? '')
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }
-
-    // ── Данные от модели и из карточек: чистим на входе и экранируем на выходе ──
-
-    /** Имя/название: без разметки и кавычек, ограниченной длины. */
-    function cleanLabel(value, max = 60) {
-        return String(value ?? '').replace(/[<>"'`\\]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
-    }
-
-    /** Свободный текст (био, стиль): без угловых скобок. Кавычки оставляем — на выводе их экранирует escapeHtml. */
-    function cleanFreeText(value, max = 400) {
-        return String(value ?? '').replace(/[<>]/g, '').trim().slice(0, max);
-    }
-
-    /** @хэндл: только буквы, цифры, «_» и «.». Пусто, если ничего не осталось. */
-    function cleanHandle(value) {
-        const body = String(value ?? '').replace(/^@+/, '').replace(/[^\p{L}\p{N}_.]/gu, '').slice(0, 40);
-        return body ? `@${body}` : '';
-    }
-
-    /** Цвет в style="…": только #hex, иначе запасной. */
-    function safeColor(value, fallback = '#333') {
-        const v = String(value ?? '').trim();
-        return /^#[0-9a-f]{3,8}$/i.test(v) ? v : fallback;
-    }
-
-    /** background-image: url("…") из строки: кавычки, скобки и переводы строк кодируются. */
-    function cssImageUrl(value) {
-        const v = String(value ?? '').replace(/["'()\\\s]/g, c => encodeURIComponent(c) === c ? `%${c.charCodeAt(0).toString(16).padStart(2, '0')}` : encodeURIComponent(c));
-        return `url("${v}")`;
-    }
-
-    /** Целое неотрицательное число (лайки, репосты): модель может прислать там что угодно. */
-    function safeCount(value) {
-        const n = Math.round(Number(value));
-        return Number.isFinite(n) && n > 0 ? Math.min(n, 1e12) : 0;
-    }
-
-    const NOVA_LOCAL_IMAGE_RE = /^(?:\/?user\/images\/[^\s"'<>`\\]+|data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+)$/i;
-    /** Картинка из текста поста: только наша папка или data:image — внешние ссылки (трекинг) не грузим. */
-    function isLocalImagePath(value) {
-        const v = String(value ?? '').trim();
-        return NOVA_LOCAL_IMAGE_RE.test(v) && !v.includes('..');
-    }
-
-    /** Из поста/ответа от модели берём только известные поля — остальные ключи в данные не попадают. */
-    function pickModelItemFields(raw) {
-        const item = {
-            text: String(raw?.text ?? ''),
-            likes: safeCount(raw?.likes),
-            retweets: safeCount(raw?.retweets),
-        };
-        if (raw?.time !== undefined && raw?.time !== null) item.time = String(raw.time).slice(0, 40);
-        if (typeof raw?.image_prompt === 'string' && raw.image_prompt.trim()) item.image_prompt = raw.image_prompt;
-        if (typeof raw?.image_caption === 'string' && raw.image_caption.trim()) item.image_caption = raw.image_caption.slice(0, 500);
-        return item;
-    }
-
-    /** https:// всегда; http:// только для своего компьютера и домашней сети. */
-    function isAllowedImageEndpoint(value) {
-        let u;
-        try { u = new URL(String(value ?? '').trim()); } catch { return false; }
-        if (u.protocol === 'https:') return true;
-        if (u.protocol !== 'http:') return false;
-        const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-        return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h === '::1'
-            || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)
-            || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h);
-    }
 
     // Битая картинка: превью подменяем полным файлом, аватар прячем. Раньше это делали
     // inline-обработчики onerror в разметке — теперь один делегированный на страницу.
@@ -4620,6 +2735,7 @@ sketch or construction lines.`,
         // Досоздаёт актуальную картинку под открытым постом/перепиской после
         // смены или перегенерации версии — вьюер и список за ним не должны разъезжаться.
         const refreshOpenViews = () => {
+            postComposer?.photoChanged(item);
             if ((ctx.type === 'post' || ctx.type === 'reply') && $('#nova-view-single-post').hasClass('active')) {
                 openSinglePost(ctx.feedIndex);
             }
@@ -4938,11 +3054,30 @@ sketch or construction lines.`,
                 lastTap = currentTime;
             });
 
+            // Мышь: увеличенную картинку двигаем, двойной клик приближает и возвращает
+            $overlay.on('mousedown', (e) => {
+                if (e.button !== 0 || scale === 1 || $(e.target).closest('button, .nova-icon-btn').length || isViewerChrome(e)) return;
+                e.preventDefault();
+                const from = { x: e.clientX - currentX, y: e.clientY - currentY };
+                $overlay.on('mousemove.novaPan', (move) => {
+                    currentX = move.clientX - from.x;
+                    currentY = move.clientY - from.y;
+                    updateTransform(false);
+                }).one('mouseup.novaPan mouseleave.novaPan', () => $overlay.off('.novaPan'));
+            });
+            $img.on('dblclick', () => {
+                scale = scale > 1 ? 1 : 2.5;
+                currentX = 0;
+                currentY = 0;
+                $img.css('transform-origin', 'center center');
+                updateTransform(true);
+            });
+
             // Wheel zoom for desktop
             $overlay.on('wheel', (e) => {
                 if (isViewerChrome(e)) return;
                 e.preventDefault();
-                const delta = e.originalEvent.deltaY > 0 ? -0.1 : 0.1;
+                const delta = e.originalEvent.deltaY > 0 ? -0.25 : 0.25;
                 scale = Math.max(1, Math.min(scale + delta, 5));
                 if (scale === 1) {
                     currentX = 0;
@@ -5027,10 +3162,8 @@ sketch or construction lines.`,
             });
 
             const triggerRegenerate = async (newPromptText = null) => {
-                const profile = getActiveImageProfile();
-                if (!profile) return toastr.warning(t('Не настроено подключение для генерации'));
+                if (!getActiveImageProfile()) return toastr.warning(t('Не настроено подключение для генерации'));
 
-                const author = item.handle || item.sender_handle || item.senderName || '';
                 const promptText = newPromptText !== null ? newPromptText : text;
                 const opts = currentVersion.opts || {};
                 
@@ -5049,10 +3182,7 @@ sketch or construction lines.`,
                 refreshOpenViews();
 
                 try {
-                    const useRefs = profile.apiType === 'gemini' || profile.apiType === 'naistera';
-                    const refs = useRefs ? await prepareReferences(matchReferences(author, promptText)) : [];
-                    
-                    const dataUrl = await generateNovaImage(promptText, profile, refs, opts);
+                    const dataUrl = await drawShot(promptText, opts);
                     const uploaded = await uploadNovaImageWithThumbnail(dataUrl);
 
                     // Добавляем новую версию
@@ -5106,28 +3236,7 @@ sketch or construction lines.`,
 
 
     function formatPostText(text) {
-        if (!text) return '';
-        const source = String(text);
-
-        // Сначала экранируем ВСЁ: HTML из ответа модели (или из карточки/лорбука через
-        // неё) отображается текстом. @упоминания и ![картинки] собираем из безопасных кусков
-        const withHandles = chunk => escapeHtml(chunk).replace(/@([a-zA-Z0-9_]+)/g, match => {
-            return `<span class="nova-clickable-handle" data-handle="${match}" style="color: var(--nova-accent); cursor: pointer;" title="${t('Открыть профиль')}">${match}</span>`;
-        });
-
-        let out = '';
-        let last = 0;
-        const imageRe = /!\[([^\]]*)\]\(([^)]+)\)/g;
-        let m;
-        while ((m = imageRe.exec(source))) {
-            out += withHandles(source.slice(last, m.index));
-            const url = m[2].trim();
-            out += isLocalImagePath(url)
-                ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(m[1])}" style="max-width: 100%; max-height: 200px; border-radius: 8px; margin-top: 4px; display: block; object-fit: contain;">`
-                : withHandles(m[0]);
-            last = m.index + m[0].length;
-        }
-        return out + withHandles(source.slice(last));
+        return formatPostTextCore(text, t('Открыть профиль'));
     }
 
     // ---- Персоны юзера ----
@@ -5197,163 +3306,24 @@ sketch or construction lines.`,
     // Collect all active NPCs and characters (с учётом отключённых персонажей)
     function getActiveProfiles() {
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
-        const active = [];
-
-        if (stContext) {
-            const charProfiles = stContext.extensionSettings?.NOVA?.charProfiles || {};
-            const { characters, groups, characterId, groupId } = stContext;
-
-            // User Persona
-            const personaName = stContext.name1 || 'User';
-            const personaAvatarUrl = currentPersonaAvatarId();
-            const activePersona = getActivePersonaEntry();
-            if (personaName) {
-                const genProfile = (activePersona && charProfiles[activePersona.id]) || {};
-                let avatarUrl = personaAvatarUrl ? `/User Avatars/${personaAvatarUrl}` : '';
-                if (genProfile.custom_avatar) avatarUrl = genProfile.custom_avatar;
-                let h = genProfile.handle || `@${transliterate(personaName || 'user')}`;
-                if (!h.startsWith('@')) h = '@' + h;
-                active.push({
-                    type: 'char',
-                    isUser: true,
-                    name: genProfile.name || personaName,
-                    // Имя, под которым персона известна в самом чате. В соцсети профиль
-                    // можно переименовать во что угодно, но ролеплею нужно имя из Таверны —
-                    // иначе расшифровка ника указывает на кого-то, кого в чате не существует
-                    chatName: personaName,
-                    handle: h,
-                    avatar: avatarUrl,
-                    banner: genProfile.banner || null,
-                    desc: genProfile.desc,
-                    style: genProfile.style
-                });
-            }
-
-            if (groupId && groups) {
-                const group = groups.find(g => g.id === groupId || String(g.id) === String(groupId));
-                if (group && group.members) {
-                    group.members.forEach(memberId => {
-                        const char = characters.find(c => c.avatar === memberId || String(c.id) === String(memberId));
-                        if (char && !disabledGroupChars.has(String(memberId))) {
-                            const genProfile = charProfiles[char.avatar] || {};
-                            let avatarUrl = char.avatar ? `/characters/${char.avatar}` : '';
-                            if (genProfile.custom_avatar) avatarUrl = genProfile.custom_avatar;
-                            let h = genProfile.handle || `@${transliterate(char.name || 'user')}`;
-                            if (!h.startsWith('@')) h = '@' + h;
-                            active.push({ type: 'char', name: genProfile.name || char.name, chatName: char.name, handle: h, avatar: avatarUrl, banner: genProfile.banner || null, desc: genProfile.desc, style: genProfile.style });
-                        }
-                    });
-                }
-            } else if (characterId !== undefined && characters && characters[characterId]) {
-                const char = characters[characterId];
-                if (!disabledGroupChars.has(String(char.avatar))) {
-                    const genProfile = charProfiles[char.avatar] || {};
-                    let avatarUrl = char.avatar ? `/characters/${char.avatar}` : '';
-                    if (genProfile.custom_avatar) avatarUrl = genProfile.custom_avatar;
-                    let h = genProfile.handle || `@${transliterate(char.name || 'user')}`;
-                    if (!h.startsWith('@')) h = '@' + h;
-                    active.push({ type: 'char', name: genProfile.name || char.name, chatName: char.name, handle: h, avatar: avatarUrl, banner: genProfile.banner || null, desc: genProfile.desc, style: genProfile.style });
-                }
-            }
-        }
-
-        // 2. Default Folder NPCs
-        if (defaultFolder.active) {
-            defaultFolder.npcs.filter(n => n.active).forEach(n => {
-                active.push({ type: 'npc', name: n.name, handle: n.handle, avatar: n.avatar, banner: n.banner || null, desc: n.desc, style: n.style, color: n.color });
-            });
-        }
-
-        const currentChatId = stContext ? stContext.chatId : null;
-
-        // 3. Custom Folders (only active ones for the current chat, or global ones без привязки)
-        customFolders.filter(f => f.active && (!f.chatIds || f.chatIds.includes(currentChatId))).forEach(f => {
-            f.npcs.filter(n => n.active).forEach(n => {
-                active.push({ type: 'npc', name: n.name, handle: n.handle, avatar: n.avatar, banner: n.banner || null, desc: n.desc, style: n.style, color: n.color });
-            });
+        return buildActiveProfiles(stContext, {
+            personaAvatarId: stContext ? currentPersonaAvatarId() : null,
+            activePersona: stContext ? getActivePersonaEntry() : null,
+            disabledGroupChars, defaultFolder, customFolders,
         });
-
-        return active;
     }
 
-    // Нормализация хэндла: убираем @, пробелы и регистр
-    function normHandle(value) {
-        return String(value ?? '').trim().toLowerCase().replace(/^@+/, '');
-    }
 
-    // Ищем профиль автора по хэндлу (или имени, если ИИ подставил имя вместо хэндла)
     function resolveAuthorProfile(rawHandle, activeProfiles, rawName) {
-        const profiles = activeProfiles || [];
-        const handleKey = normHandle(rawHandle);
-        const nameKey = normHandle(rawName);
-
-        if (handleKey === 'user') {
-            return profiles.find(ap => ap.isUser) || { name: t('Вы'), handle: '@user', avatar: '', color: '#1da1f2' };
-        }
-
-        let profile = null;
-        if (handleKey) {
-            profile = profiles.find(ap => normHandle(ap.handle) === handleKey)
-                || profiles.find(ap => normHandle(ap.name) === handleKey);
-        }
-        if (!profile && nameKey) {
-            profile = profiles.find(ap => normHandle(ap.name) === nameKey)
-                || profiles.find(ap => normHandle(ap.handle) === nameKey);
-        }
-        if (profile) return profile;
-
-        const fallbackHandle = cleanHandle(handleKey) || '@unknown';
-        const fallbackName = cleanLabel(rawName) || (handleKey ? fallbackHandle : 'Unknown');
-        return { name: fallbackName, handle: fallbackHandle, avatar: '', color: '#333' };
+        return resolveAuthorProfileFrom(rawHandle, activeProfiles, rawName, t('Вы'));
     }
 
-    // Рекурсивно проставляет имя/хэндл/аватар/цвет для веток ответов ЛЮБОЙ вложенности
     function mapRepliesRecursive(rawReplies, activeProfiles, depth = 0) {
-        if (!Array.isArray(rawReplies) || depth > 12) return [];
-        const userHandle = activeProfiles.find(p => p.isUser)?.handle;
-        return rawReplies
-            .filter(r => r && typeof r === 'object')
-            .filter(r => {
-                // Модель периодически пишет реплаи от лица игрока, несмотря на запрет в промпте.
-                // Отсекаем здесь: в ветке ответов юзер говорит только сам, руками.
-                if (!userHandle) return true;
-                const author = r.author_handle ?? r.authorHandle ?? r.handle;
-                if (!author || normHandle(author) !== normHandle(userHandle)) return true;
-                console.warn('[NOVA] Отброшен ответ, написанный от лица игрока:', r.text);
-                return false;
-            })
-            .map(r => {
-                const prof = resolveAuthorProfile(r.author_handle ?? r.authorHandle ?? r.handle, activeProfiles, r.name);
-                return {
-                    ...pickModelItemFields(r),
-                    handle: prof.handle,
-                    name: prof.name,
-                    avatar: prof.avatar || '',
-                    color: prof.color || '#333',
-                    text: r.text || '',
-                    replies: mapRepliesRecursive(r.replies, activeProfiles, depth + 1),
-                    // Чужой путь к картинке из контекста чата — см. комментарий в generateFeed
-                    image: undefined,
-                };
-            });
+        return mapRepliesCore(rawReplies, activeProfiles, depth, t('Вы'));
     }
 
-    /**
-     * Строка профиля для промпта. Это обвязка, а не вывод — поэтому всегда по-английски
-     * и не зависит от языка ролевой (инструкции модели на английском, пишет она на
-     * языке РП). Раньше эта строка была собрана вручную в пяти местах, каждое со своими
-     * русскими формулировками.
-     * @param {object} p профиль из getActiveProfiles()
-     * @param {{bullet?: boolean}} [opts] bullet — префикс «- » для списков в ленте
-     */
-    function promptProfileLine(p, { bullet = false } = {}) {
-        const head = `${bullet ? '- ' : ''}${p.name} (${p.handle}):`;
-        if (p.type === 'npc') return `${head} ${p.desc || ''} | Style: ${p.style || ''}`;
-        if (p.isUser) return `${head} [PLAYER / USER] NEVER write posts or messages as this account.`;
-        return `${head} Character from the current chat — personality, history and style come from their character card.`;
-    }
-
-    async function getChatContext() {
+    /** @param {Object} [thread] переписка, чья история идёт в промпт отдельно, — её строки из чата убираем */
+    async function getChatContext(thread = null) {
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         if (!stContext || !stContext.chat) return "No context.";
 
@@ -5440,7 +3410,10 @@ sketch or construction lines.`,
         }
 
         // 5. Recent Chat History
-        const recent = stContext.chat.slice(-depth).map(m => `${m.name}: ${m.mes}`).join('\n');
+        const recent = stContext.chat.slice(-depth)
+            .map(m => ({ name: m.name, mes: thread ? withoutMirrored(m, thread.messages) : m.mes }))
+            .filter(m => m.mes)
+            .map(m => `${m.name}: ${m.mes}`).join('\n');
         contextParts.push(`CHAT HISTORY (last ${depth} messages):\n${recent || "No messages in the chat yet."}`);
 
         return contextParts.join('\n\n---\n\n');
@@ -5464,24 +3437,53 @@ sketch or construction lines.`,
         }
     }
 
+    /** Копия ленты, лички и отношений из другого чата; тот чат не меняется. */
+    function takeFeedFrom(sourceId) {
+        const store = SillyTavern.getContext().extensionSettings.NOVA;
+        const source = store.chatFeeds?.[sourceId];
+        if (!source || feedPosts.length) return;
+        const chatId = getCurrentChatId();
+        // Своя переписка этого чата важнее; пришедшее из текста ролевой вернёт сверка
+        const ownDms = dmThreads.some(thread => (thread.messages || []).some(m => !m.chat));
+        store.chatFeeds[chatId] = {
+            ...structuredClone(source),
+            ...(ownDms ? { dmThreads: store.chatFeeds[chatId]?.dmThreads || [], smsHidden } : {}),
+        };
+        const relationships = store.relationshipsByChat?.[sourceId];
+        if (relationships && !getRelationshipSettings().tracked.length) store.relationshipsByChat[chatId] = structuredClone(relationships);
+        loadFeed();
+        saveFeed();
+        chatBridge.scheduleSync(false);
+        renderFeed();
+        updateUnreadBadge();
+        updateRelationshipBadge();
+    }
+
     function renderFeed() {
         syncSummaryMarkers();
         const $container = $('#nova-feed-container');
         $container.empty();
 
+        $('#nova-panel-container').toggleClass('nova-selecting', feedSelectMode);
         if (feedSelectMode) {
             $('#nova-feed-cancel-select-btn').show();
             $('#nova-feed-confirm-delete-btn').show().text(`${t('Удалить')} (${selectedFeedPosts.size})`);
-            $('#nova-feed-delete-btn').hide();
         } else {
             $('#nova-feed-cancel-select-btn').hide();
             $('#nova-feed-confirm-delete-btn').hide();
-            $('#nova-feed-delete-btn').show();
         }
         updateFeedFabs();
 
         if (feedPosts.length === 0) {
-            $container.append(`<div class="nova-post" style="justify-content: center; padding: 32px; color: var(--nova-text-muted);">${t('Лента ожидает постов...')}</div>`);
+            const siblings = findSiblingFeeds(SillyTavern.getContext().extensionSettings?.NOVA?.chatFeeds, getCurrentChatId(), SillyTavern.getContext().name2);
+            $container.append(`<div class="nova-feed-empty"><div>${t('Лента ожидает постов...')}${siblings.length ? `<button type="button" class="nova-pill" id="nova-feed-take">${t('Взять из другого чата')}</button>` : ''}</div></div>`);
+            $('#nova-feed-take').on('click', function() {
+                showItemActionMenu(siblings.map(s => ({
+                    icon: 'fa-clone',
+                    label: `${s.label} · ${pluralUi(s.posts, { ru: ['пост', 'поста', 'постов'], en: ['post', 'posts'] })}`,
+                    onClick: () => takeFeedFrom(s.chatId),
+                })), this);
+            });
             return;
         }
 
@@ -5511,7 +3513,7 @@ sketch or construction lines.`,
         feedPosts.forEach((post, index) => {
             const avatarHtml = post.avatar 
                 ? `<img src="${escapeHtml(post.avatar)}" class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(post.handle)}">` 
-                : `<div class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(post.handle)}" style="background-color: ${safeColor(post.color, '#333')}; color: white; font-weight: bold; font-size: 18px;">${escapeHtml((post.name || '?').charAt(0).toUpperCase())}</div>`;
+                : `<div class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(post.handle)}" style="${letterStyle(post.color, '#333')} font-weight: bold; font-size: 18px;">${escapeHtml((post.name || '?').charAt(0).toUpperCase())}</div>`;
             
             const repliesCount = countRepliesDeep(post.replies);
 
@@ -5532,6 +3534,7 @@ sketch or construction lines.`,
                             <div class="nova-post-time">· ${describePostAge(post)}</div>
                         </div>
                         <div class="nova-post-text">${formatPostText(post.text)}</div>
+                        ${renderPoll(post)}
                         ${renderAttachedImage({...post, type: 'post', feedIndex: index})}
                         ${renderMusicShare(post)}
                         <div class="nova-post-stats">
@@ -5546,14 +3549,13 @@ sketch or construction lines.`,
         });
 
         $('.nova-feed-post').on('click', function(e) {
-            if ($(e.target).closest('.nova-clickable-profile').length > 0) return;
             if (feedSelectMode) {
                 const idx = $(this).data('index');
                 if (e.target.type !== 'checkbox') {
                     const $cb = $(this).find('.nova-feed-checkbox');
                     $cb.prop('checked', !$cb.prop('checked')).trigger('change');
                 }
-            } else {
+            } else if (!$(e.target).closest(POST_OWN_CLICKS).length) {
                 openSinglePost($(this).data('index'));
             }
         });
@@ -5610,11 +3612,12 @@ sketch or construction lines.`,
 
         const avatarHtml = post.avatar
             ? `<img src="${escapeHtml(post.avatar)}" class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(post.handle)}">` 
-            : `<div class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(post.handle)}" style="background-color: ${safeColor(post.color, '#333')}; color: white; font-weight: bold; font-size: 18px;">${escapeHtml((post.name || '?').charAt(0).toUpperCase())}</div>`;
+            : `<div class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(post.handle)}" style="${letterStyle(post.color, '#333')} font-weight: bold; font-size: 18px;">${escapeHtml((post.name || '?').charAt(0).toUpperCase())}</div>`;
         
         const repliesCount = countRepliesDeep(post.replies);
         if (!post.replies) post.replies = [];
-        let replyTarget = { handle: post.handle, text: post.text, targetArray: post.replies };
+        const postForPrompt = `${post.text || ''}${describePostExtras(post)}`.trim();
+        let replyTarget = { handle: post.handle, text: postForPrompt, targetArray: post.replies };
 
         const mainHtml = `
             <div class="nova-post nova-long-pressable" data-item-type="main-post" data-index="${index}" style="border: none; flex-direction: column; gap: 12px; padding: 16px; padding-bottom: 0;">
@@ -5625,7 +3628,8 @@ sketch or construction lines.`,
                         <span class="nova-clickable-profile" data-handle="${escapeHtml(post.handle)}" style="color: var(--nova-text-muted); font-size: 15px;">${escapeHtml(post.handle)}</span>
                     </div>
                 </div>
-                <div class="nova-post-text" style="font-size: 18px; line-height: 1.5; margin: 4px 0;">${formatPostText(post.text)}</div>
+                ${post.text ? `<div class="nova-post-text" style="font-size: 18px; line-height: 1.5; margin: 4px 0;">${formatPostText(post.text)}</div>` : ''}
+                ${renderPoll(post)}
                 ${renderAttachedImage({...post, type: 'post', feedIndex: index})}
                 ${renderMusicShare(post)}
                 <div class="nova-post-stats" style="display: flex; gap: 20px; padding: 16px 0; margin: 0; font-size: 15px; color: var(--nova-text-muted); border-top: 1px solid var(--nova-border);">
@@ -5648,7 +3652,7 @@ sketch or construction lines.`,
                 if (!reply.replies) reply.replies = [];
                 const rAvatarHtml = reply.avatar 
                     ? `<img src="${escapeHtml(reply.avatar)}" class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(reply.handle)}" style="width: 32px; height: 32px; min-width: 32px;">` 
-                    : `<div class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(reply.handle)}" style="width: 32px; height: 32px; min-width: 32px; background-color: ${safeColor(reply.color, '#333')}; color: white; font-weight: bold; font-size: 14px;">${escapeHtml((reply.name || '?').charAt(0).toUpperCase())}</div>`;
+                    : `<div class="nova-profile-avatar nova-clickable-profile" data-handle="${escapeHtml(reply.handle)}" style="width: 32px; height: 32px; min-width: 32px; ${letterStyle(reply.color, '#333')} font-weight: bold; font-size: 14px;">${escapeHtml((reply.name || '?').charAt(0).toUpperCase())}</div>`;
                 
                 const hasReplies = reply.replies && reply.replies.length > 0;
                 const replyKey = currentPath.join(',');
@@ -5743,7 +3747,7 @@ sketch or construction lines.`,
             if (!post.replies) post.replies = [];
             replyTarget = {
                 handle: post.handle,
-                text: post.text,
+                text: postForPrompt,
                 targetArray: post.replies
             };
             $('#nova-single-post-reply-input').attr('placeholder', `${t('Ответить')} ${replyTarget.handle}...`).focus();
@@ -5784,7 +3788,7 @@ sketch or construction lines.`,
                 
                 // Весь этот батч — реакции НА конкретный реплай юзера в треде, не обычная
                 // лента вперемешку с чужими темами: строгий фильтр релевантности тут не нужен
-                const prompt = NovaPrompts.generateFeedReply(profilesInfo, chatContext, replyTarget.text, text, replyTarget.handle, userProfile.handle, buildRelationshipInstruction(userProfile.handle, 'feed-reaction') + buildMusicInstruction());
+                const prompt = NovaPrompts.generateFeedReply(profilesInfo, chatContext, replyTarget.text, text, replyTarget.handle, userProfile.handle, buildRelationshipInstruction(userProfile.handle, 'feed-reaction') + buildMusicInstruction() + buildFeedFreshness(userProfile.handle, 'feed-reaction', post.replies));
                 let result = await callAI(prompt);
                 let parsed = parseJSONFromText(result);
                 if (parsed && Array.isArray(parsed.posts) && parsed.posts.length > 0) {
@@ -5835,11 +3839,29 @@ sketch or construction lines.`,
             if (userProfile.avatar) {
                 $replyAvatar.replaceWith(`<img id="nova-single-post-reply-avatar" src="${escapeHtml(userProfile.avatar)}" class="nova-profile-avatar" style="width: 32px; height: 32px; min-width: 32px; border-radius: 50%; object-fit: cover;">`);
             } else {
-                $replyAvatar.replaceWith(`<div id="nova-single-post-reply-avatar" class="nova-profile-avatar" style="width: 32px; height: 32px; min-width: 32px; background-color: ${safeColor(userProfile.color, '#1da1f2')}; color: white; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: bold; border-radius: 50%;">${escapeHtml((userProfile.name || '?').charAt(0).toUpperCase())}</div>`);
+                $replyAvatar.replaceWith(`<div id="nova-single-post-reply-avatar" class="nova-profile-avatar" style="width: 32px; height: 32px; min-width: 32px; ${letterStyle(userProfile.color, '#1da1f2')} display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: bold; border-radius: 50%;">${escapeHtml((userProfile.name || '?').charAt(0).toUpperCase())}</div>`);
             }
         }
 
+        bringOverlayToFront(document.getElementById('nova-view-single-post'));
         $('#nova-view-single-post').addClass('active');
+    }
+
+    /**
+     * Тред и профиль открываются друг из друга, а z-index у них фиксированный —
+     * профиль, открытый из треда, оказывался под ним. Открытый последним кладём
+     * поверх уже открытых экранов панели.
+     */
+    function bringOverlayToFront(el) {
+        if (!el) return;
+        // Свой z-index из разметки запоминаем один раз и каждый раз начинаем с него
+        if (el.dataset.novaBaseZ === undefined) el.dataset.novaBaseZ = el.style.zIndex || '';
+        el.style.zIndex = el.dataset.novaBaseZ;
+        const own = parseInt(getComputedStyle(el).zIndex, 10) || 0;
+        const top = [...document.querySelectorAll('#nova-panel-container > .nova-folder-overlay.active')]
+            .filter(other => other !== el)
+            .reduce((max, other) => Math.max(max, parseInt(getComputedStyle(other).zIndex, 10) || 0), 0);
+        if (top >= own) el.style.zIndex = String(top + 1);
     }
 
     function updateUnreadBadge() {
@@ -5875,42 +3897,44 @@ sketch or construction lines.`,
         }
     }
 
+    /** Открывает переписку с профилем; если её нет — заводит пустую. */
+    function openDMWith(profile) {
+        let index = dmThreads.findIndex(th => !th.isGroup && normHandle(th.handle) === normHandle(profile.handle));
+        if (index === -1) {
+            dmThreads.unshift({ isGroup: false, name: profile.name, handle: profile.handle, avatar: profile.avatar, color: profile.color, unread: 0, messages: [] });
+            index = 0;
+            saveFeed();
+            renderDMs();
+        }
+        openSingleDM(index);
+    }
+
     function renderDMs() {
         refreshThreadProfiles();
         const $container = $('#nova-view-dms');
         $container.empty();
-        $container.append(`
-            <div style="padding: 16px; display: flex; justify-content: space-between; align-items: center;">
-                <h2 style="margin-top:0; margin-bottom:0;">${t('Сообщения')}</h2>
-                <button id="nova-new-dm-btn" title="${t('Написать сообщение')}" style="background: transparent; color: var(--nova-accent); border: none; cursor: pointer; font-size: 20px; transition: 0.2s;"><i class="fa-solid fa-pen-to-square"></i></button>
-            </div>
-            <div id="nova-dms-list"></div>
-        `);
-        
+        $container.append('<div id="nova-dms-list"></div>');
+
         $('#nova-new-dm-btn').off('click').on('click', () => {
             const $listContainer = $('#nova-new-dm-profiles-list');
             $listContainer.empty();
             $('#nova-new-dm-group-details').hide();
             $('#nova-new-group-name').val('');
-            $('#nova-new-dm-create-group-btn').css('color', 'var(--nova-text)');
+            $('#nova-new-dm-create-group-btn').removeClass('active');
             
             const activeProfiles = getActiveProfiles().filter(p => !p.isUser);
             if (activeProfiles.length === 0) {
                 $listContainer.append(`<div style="color: var(--nova-text-muted); text-align: center; padding: 20px;">${t('Нет доступных персонажей.')}</div>`);
             } else {
                 activeProfiles.forEach(p => {
-                    const avatarHtml = p.avatar 
-                        ? `<img src="${escapeHtml(p.avatar)}" style="width:48px;height:48px;border-radius:50%;object-fit:cover;">` 
-                        : `<div style="width:48px;height:48px;border-radius:50%;background-color:${safeColor(p.color, '#333')};color:white;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:20px;">${escapeHtml((p.name || '?').charAt(0).toUpperCase())}</div>`;
-                    
                     const phtml = `
-                        <div class="nova-new-dm-profile-card" data-handle="${escapeHtml(p.handle)}" style="display:flex; gap:12px; align-items:center; padding:12px; border-radius:12px; background:var(--nova-surface-hover); cursor:pointer;">
-                            <input type="checkbox" class="nova-new-group-checkbox" value="${escapeHtml(p.handle)}" style="display:none; width: 18px; height: 18px; accent-color: var(--nova-accent); cursor: pointer; flex-shrink: 0;">
-                            ${avatarHtml}
-                            <div>
-                                <div style="font-weight:bold; font-size:15px;">${escapeHtml(p.name)}</div>
-                                <div style="font-size:13px; color:var(--nova-text-muted);">${escapeHtml(p.handle)}</div>
-                            </div>
+                        <div class="nova-row nova-new-dm-profile-card" role="button" tabindex="0" data-handle="${escapeHtml(p.handle)}">
+                            <input type="checkbox" class="nova-new-group-checkbox" value="${escapeHtml(p.handle)}" style="display:none;">
+                            ${renderThreadAvatar(p, 40)}
+                            <span class="nova-row-main">
+                                <span class="nova-row-title">${escapeHtml(p.name)}</span>
+                                <span class="nova-row-sub">${escapeHtml(p.handle)}</span>
+                            </span>
                         </div>
                     `;
                     $listContainer.append(phtml);
@@ -5950,11 +3974,11 @@ sketch or construction lines.`,
                 if (isGroupMode) {
                     $('#nova-new-dm-group-details').slideDown();
                     $('.nova-new-group-checkbox').show().prop('checked', false);
-                    $(this).css('color', 'var(--nova-accent)');
+                    $(this).addClass('active');
                 } else {
                     $('#nova-new-dm-group-details').slideUp();
                     $('.nova-new-group-checkbox').hide().prop('checked', false);
-                    $(this).css('color', 'var(--nova-text)');
+                    $(this).removeClass('active');
                 }
             });
 
@@ -5962,7 +3986,7 @@ sketch or construction lines.`,
                 isGroupMode = false;
                 $('#nova-new-dm-group-details').slideUp();
                 $('.nova-new-group-checkbox').hide().prop('checked', false);
-                $('#nova-new-dm-create-group-btn').css('color', 'var(--nova-text)');
+                $('#nova-new-dm-create-group-btn').removeClass('active');
                 resetNewGroupAvatar();
             });
 
@@ -6022,30 +4046,10 @@ sketch or construction lines.`,
                     return;
                 }
 
-                const handle = $(this).data('handle');
-                const profile = activeProfiles.find(p => p.handle === handle);
+                const profile = activeProfiles.find(p => p.handle === $(this).data('handle'));
                 if (!profile) return;
-                
                 $('#nova-view-new-dm-overlay').removeClass('active');
-                
-                let existingIndex = dmThreads.findIndex(t => !t.isGroup && t.handle.toLowerCase() === handle.toLowerCase());
-                if (existingIndex !== -1) {
-                    openSingleDM(existingIndex);
-                } else {
-                    const newThread = {
-                        isGroup: false,
-                        name: profile.name,
-                        handle: profile.handle,
-                        avatar: profile.avatar,
-                        color: profile.color,
-                        unread: 0,
-                        messages: []
-                    };
-                    dmThreads.unshift(newThread);
-                    saveFeed();
-                    renderDMs();
-                    openSingleDM(0);
-                }
+                openDMWith(profile);
             });
             
             $('#nova-view-new-dm-overlay').addClass('active');
@@ -6065,7 +4069,7 @@ sketch or construction lines.`,
             const unreadBadge = dm.unread > 0 ? `<div style="background: var(--nova-accent); color: white; border-radius: 50%; min-width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: bold; padding: 0 6px;">${dm.unread}</div>` : '';
 
             const html = `
-                <div class="nova-dm-card" data-index="${index}" style="display: flex; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--nova-border); cursor: pointer; transition: background 0.2s; position: relative;">
+                <div class="nova-dm-card" data-index="${index}" style="display: flex; align-items: center; gap: 12px; padding: 12px 8px 12px 16px; border-bottom: 1px solid var(--nova-border); cursor: pointer; transition: background 0.2s; position: relative;">
                     ${avatarHtml}
                     <div style="flex: 1; overflow: hidden;">
                         <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px;">
@@ -6076,38 +4080,33 @@ sketch or construction lines.`,
                             <div class="nova-dm-text" style="color: var(--nova-text-muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 80%;">
                                 ${lastMsg.sender === 'user' ? `${t('Вы')}: ` : ''}${lastMsg.sticker ? `${t('Стикер')} «${escapeHtml(lastMsg.sticker.name)}»` : escapeHtml(lastMsg.text)}
                             </div>
-                            <div style="display: flex; gap: 8px; align-items: center;">
-                                ${unreadBadge}
-                                <div class="nova-dm-card-delete-btn" style="color: var(--nova-text-muted); padding: 4px; border-radius: 50%; font-size: 12px; transition: color 0.2s;" title="${t('Удалить чат')}">
-                                    <i class="fa-solid fa-trash-can"></i>
-                                </div>
-                            </div>
+                            ${unreadBadge}
                         </div>
                     </div>
+                    <button type="button" class="nova-row-btn nova-dm-card-menu" title="${t('Действия')}" aria-label="${t('Действия')}"><i class="fa-solid fa-ellipsis"></i></button>
                 </div>
             `;
             $list.append(html);
         });
 
         $('.nova-dm-card').on('click', function(e) {
-            if ($(e.target).closest('.nova-dm-card-delete-btn').length) {
-                const idx = $(this).data('index');
-                novaConfirm(`${t('Вы уверены, что хотите удалить весь чат?')} ${t('Это действие необратимо.')}`, () => {
-                    (dmThreads[idx]?.messages || []).forEach(revertRelationshipsDeep);
-                    const [removed] = dmThreads.splice(idx, 1);
-                    saveFeed();
-                    releaseNovaImages(removed);
-                    renderDMs();
-                });
+            const idx = $(this).data('index');
+            const menuBtn = $(e.target).closest('.nova-dm-card-menu')[0];
+            if (!menuBtn) {
+                openSingleDM(idx);
                 return;
             }
-            openSingleDM($(this).data('index'));
-        });
-
-        $('.nova-dm-card-delete-btn').hover(function() {
-            $(this).css('color', '#f44336');
-        }, function() {
-            $(this).css('color', 'var(--nova-text-muted)');
+            showItemActionMenu([{
+                icon: 'fa-trash-can', label: t('Удалить чат'), danger: true, onClick: () => {
+                    novaConfirm(`${t('Вы уверены, что хотите удалить весь чат?')} ${t('Это действие необратимо.')}`, () => {
+                        (dmThreads[idx]?.messages || []).forEach(revertRelationshipsDeep);
+                        const [removed] = dmThreads.splice(idx, 1);
+                        saveFeed();
+                        releaseNovaImages(removed);
+                        renderDMs();
+                    });
+                },
+            }], menuBtn);
         });
 
         updateUnreadBadge();
@@ -6143,12 +4142,7 @@ sketch or construction lines.`,
         // Команда может быть не единственной строкой в поле — подпись до или после
         // неё идёт обычным текстом (см. обработчик отправки). Подсказку смотрим
         // только по ПОСЛЕДНЕЙ строке — той, что сейчас набирают.
-        const valueLines = String($('#nova-single-dm-reply-input').val() || '').split('\n');
-        const m = valueLines[valueLines.length - 1].match(/^\/(\S*)$/);
-        if (!m) return hideDMCommandHints();
-
-        const typed = m[1].toLowerCase();
-        const matches = NOVA_DM_COMMANDS.filter(c => c.name.slice(1).toLowerCase().startsWith(typed));
+        const matches = matchDMCommands(NOVA_DM_COMMANDS, $('#nova-single-dm-reply-input').val());
         if (!matches.length) return hideDMCommandHints();
 
         $box.html(matches.map(c => `
@@ -6187,45 +4181,6 @@ sketch or construction lines.`,
     $(document).on('keydown.novaCmdHints', '#nova-single-dm-reply-input', function(e) {
         if (e.key === 'Escape') hideDMCommandHints();
     });
-
-    function parseUserDMCommand(raw) {
-        const text = String(raw || '').trim();
-        let m;
-
-        if ((m = text.match(/^\/(?:фото|photo)\s+(.+)$/is))) {
-            // raw — чтобы вернуть команду в поле ввода, если запрос упадёт
-            return { type: 'photo', description: m[1].trim(), raw: text };
-        }
-
-        if ((m = text.match(/^\/(?:музыка|music)\s+(.+)$/is))) {
-            return { type: 'music', tracks: [m[1].trim()], playlistName: '', raw: text };
-        }
-
-        // \b тут не годится: он опирается на ASCII \w и не видит границу между
-        // кириллической буквой и пробелом — "плейлист " перед \b проваливался
-        // целиком, ветка не срабатывала вообще ни на одном вводе
-        if ((m = text.match(/^\/(?:плейлист|playlist)(?:\s+(.*))?$/is))) {
-            // Группа необязательная (голое "/плейлист" без ничего) — тогда undefined
-            let rest = (m[1] || '').trim();
-            // "с названием" перед кавычками — необязательная связка для читаемости
-            rest = rest.replace(/^с\s+названием\s*/i, '');
-
-            let playlistName = '';
-            const quoted = rest.match(/["'«»„“”]([^"'«»„“”]+)["'«»„“”]/);
-            if (quoted) {
-                playlistName = quoted[1].trim();
-                rest = rest.slice(quoted.index + quoted[0].length);
-            }
-            // "с песнями"/"с треками" после названия — тоже необязательная связка
-            rest = rest.replace(/^\s*с\s+(?:песнями|треками)\s*/i, '').replace(/^[:\-\s]+/, '');
-
-            const tracks = rest.split(',').map(t => t.trim()).filter(Boolean).slice(0, 20);
-            if (!tracks.length) return null;
-            return { type: 'playlist', tracks, playlistName, raw: text };
-        }
-
-        return null;
-    }
 
     /**
      * Готовое сообщение игрока по команде. Строим САМИ, а не просим у модели:
@@ -6332,7 +4287,7 @@ sketch or construction lines.`,
         closeStickerPicker();
         $('#nova-single-dm-input-area').show();
         $('#nova-single-dm-delete-actions, #nova-single-dm-insert-actions').hide();
-        $('#nova-single-dm-delete-mode-btn, #nova-single-dm-transcript-btn').css('color', 'var(--nova-text-muted)');
+        $('#nova-single-dm-delete-mode-btn, #nova-single-dm-transcript-btn').removeClass('active');
 
         const stContext = SillyTavern.getContext();
         const activeProfiles = getActiveProfiles();
@@ -6361,25 +4316,32 @@ sketch or construction lines.`,
             // а системная карточка по центру, как в Телеграме: выравнивание "как у юзера" тут неуместно
             const isSystemCard = !!(msg.avatarSuggestion || msg.wallpaperChange || msg.themeChange);
             const alignSelf = isSystemCard ? 'center' : (isUser ? 'flex-end' : 'flex-start');
-            const borderRadius = isUser ? '16px 16px 4px 16px' : '16px 16px 16px 4px';
+            const borderRadius = isUser ? '18px 18px 6px 18px' : '18px 18px 18px 6px';
             const rowDirection = isUser ? 'row-reverse' : 'row';
 
             const senderNameHtml = (thread.isGroup && !isUser)
                 ? `<div style="font-size: 11px; color: var(--nova-accent); margin-bottom: 2px; padding-left: 4px; font-weight: bold;">${escapeHtml(msg.sender_name || msg.sender)}</div>`
                 : '';
 
+            // Пузырь с фото — всегда во всю ширину колонки, текст — не шире неё
+            const text = formatPostText(msg.text);
+            const music = renderMusicShare(msg);
+            const photo = renderAttachedImage({...msg, type: 'dm', msgIndex: msgIndex}, msg.text ? '' : 'margin-top: 0;');
+            const bubbleHtml = msg.image
+                ? `<div class="nova-dm-photo-bubble" style="background: ${bgColor}; color: ${textColor}; border-radius: ${borderRadius};">
+                        ${msg.text ? `<div class="nova-dm-photo-text">${text}</div>` : ''}
+                        ${photo}
+                        ${music ? `<div class="nova-dm-photo-text">${music}</div>` : ''}
+                    </div>`
+                : `<div style="background: ${bgColor}; color: ${textColor}; padding: 10px 14px; border-radius: ${borderRadius}; font-size: 15px; line-height: 1.4; word-break: break-word;">${text}${photo}${music}</div>`;
+
             const msgHtml = `
-                <div class="nova-dm-message-wrapper" data-msg-index="${msgIndex}" style="display: flex; flex-direction: column; align-items: ${alignSelf}; margin-bottom: 12px; max-width: 85%; align-self: ${alignSelf};">
+                <div class="nova-dm-message-wrapper" data-msg-index="${msgIndex}" style="display: flex; flex-direction: column; align-items: ${alignSelf}; margin-bottom: 12px; max-width: min(85%, 420px); ${msg.image ? 'width: 100%;' : ''} align-self: ${alignSelf};">
                     ${senderNameHtml}
-                    <div style="display: flex; align-items: center; gap: 8px; flex-direction: ${isSystemCard ? 'row' : rowDirection};">
+                    <div style="display: flex; align-items: center; gap: 8px; ${msg.image ? 'width: 100%;' : ''} flex-direction: ${isSystemCard ? 'row' : rowDirection};">
                         <input type="checkbox" class="nova-dm-delete-checkbox" style="display: none; width: 18px; height: 18px; accent-color: #f44336; cursor: pointer; flex-shrink: 0;">
                         ${msgIndex > lastInsertedIdx ? `<input type="checkbox" class="nova-dm-insert-checkbox" style="display: none; width: 18px; height: 18px; accent-color: var(--nova-accent); cursor: pointer; flex-shrink: 0;">` : ''}
-                        ${msg.sticker ? renderStickerMessage(msg.sticker) : msg.avatarSuggestion ? renderAvatarSuggestionCard(msg.avatarSuggestion, thread) : msg.wallpaperChange ? renderWallpaperChangeCard(msg.wallpaperChange, thread) : msg.themeChange ? renderThemeChangeCard(msg.themeChange, thread) : msg.transfer ? renderTransferCard(msg.transfer, isUser) : `
-                        <div style="background: ${bgColor}; color: ${textColor}; padding: 10px 14px; border-radius: ${borderRadius}; font-size: 15px; line-height: 1.4; word-break: break-word;">
-                            ${formatPostText(msg.text)}
-                            ${renderAttachedImage({...msg, type: 'dm', msgIndex: msgIndex}, msg.text ? '' : 'margin-top: 0;')}
-                            ${renderMusicShare(msg)}
-                        </div>`}
+                        ${msg.sticker ? renderStickerMessage(msg.sticker) : msg.avatarSuggestion ? renderAvatarSuggestionCard(msg.avatarSuggestion, thread) : msg.wallpaperChange ? renderWallpaperChangeCard(msg.wallpaperChange, thread) : msg.themeChange ? renderThemeChangeCard(msg.themeChange, thread) : msg.transfer ? renderTransferCard(msg.transfer, isUser) : bubbleHtml}
                     </div>
                     <div style="font-size: 11px; color: var(--nova-text-muted); margin-top: 4px; padding: 0 4px;">
                         ${msg.time}
@@ -6422,7 +4384,7 @@ sketch or construction lines.`,
             $('.nova-dm-insert-checkbox').hide().prop('checked', false);
             $('#nova-single-dm-input-area').show();
             $('#nova-single-dm-insert-actions').hide();
-            $('#nova-single-dm-transcript-btn').css('color', 'var(--nova-text-muted)');
+            $('#nova-single-dm-transcript-btn').removeClass('active');
         };
         const updateInsertCount = () => {
             const n = $('.nova-dm-insert-checkbox:checked').length;
@@ -6442,7 +4404,7 @@ sketch or construction lines.`,
             $messagesContainer.removeClass('delete-mode');
             $('.nova-dm-delete-checkbox').hide().prop('checked', false);
             $('#nova-single-dm-delete-actions').hide();
-            $('#nova-single-dm-delete-mode-btn').css('color', 'var(--nova-text-muted)');
+            $('#nova-single-dm-delete-mode-btn').removeClass('active');
 
             $messagesContainer.addClass('insert-mode');
             // По умолчанию отмечены ВСЕ новые сообщения — просто нажать «Вставить
@@ -6451,7 +4413,7 @@ sketch or construction lines.`,
             $('#nova-single-dm-input-area').hide();
             $('#nova-single-dm-insert-actions').css('display', 'flex');
             updateInsertCount();
-            $(this).css('color', 'var(--nova-accent)');
+            $(this).addClass('active');
         });
 
         $messagesContainer.off('change', '.nova-dm-insert-checkbox').on('change', '.nova-dm-insert-checkbox', updateInsertCount);
@@ -6480,7 +4442,7 @@ sketch or construction lines.`,
                 $('.nova-dm-delete-checkbox').hide().prop('checked', false);
                 $('#nova-single-dm-input-area').show();
                 $('#nova-single-dm-delete-actions').hide();
-                $(this).css('color', 'var(--nova-text-muted)');
+                $(this).removeClass('active');
             } else {
                 // Выходим из режима вставки, если он был активен
                 exitInsertMode();
@@ -6488,7 +4450,7 @@ sketch or construction lines.`,
                 $('.nova-dm-delete-checkbox').show();
                 $('#nova-single-dm-input-area').hide();
                 $('#nova-single-dm-delete-actions').css('display', 'flex');
-                $(this).css('color', '#f44336');
+                $(this).addClass('active');
             }
         });
 
@@ -6497,7 +4459,7 @@ sketch or construction lines.`,
             $('.nova-dm-delete-checkbox').hide().prop('checked', false);
             $('#nova-single-dm-input-area').show();
             $('#nova-single-dm-delete-actions').hide();
-            $('#nova-single-dm-delete-mode-btn').css('color', 'var(--nova-text-muted)');
+            $('#nova-single-dm-delete-mode-btn').removeClass('active');
         });
 
         $('#nova-single-dm-confirm-delete').off('click').on('click', function() {
@@ -6526,7 +4488,7 @@ sketch or construction lines.`,
                 $messagesContainer.removeClass('delete-mode');
                 $('#nova-single-dm-input-area').show();
                 $('#nova-single-dm-delete-actions').hide();
-                $('#nova-single-dm-delete-mode-btn').css('color', 'var(--nova-text-muted)');
+                $('#nova-single-dm-delete-mode-btn').removeClass('active');
 
                 openSingleDM(index);
                 toastr.success(`${t('Удалено:')} ${label}.`);
@@ -6811,22 +4773,7 @@ sketch or construction lines.`,
      * Раньше считалась только верхушка, поэтому спор персонажей в глубине треда
      * не попадал в счётчик и цифра расходилась с тем, что видно.
      */
-    // «15м», «2ч», «3д» → минуты. Модель пишет их по-разному, поэтому берём и латиницу.
-    function parseRelativeTime(value) {
-        const str = String(value || '').trim().toLowerCase();
-        const match = str.match(/(\d+)\s*([мmчhдd])/);
-        if (!match) return 0;
-        const amount = parseInt(match[1], 10) || 0;
-        const unit = match[2];
-        if (unit === 'ч' || unit === 'h') return amount * 60;
-        if (unit === 'д' || unit === 'd') return amount * 60 * 24;
-        return amount;
-    }
 
-    // Единицы по умолчанию — для интерфейса. В чат ролевой уходят единицы её языка
-    // (NovaPrompts.rp().chat.units), иначе в английской ролевой было бы «15м назад».
-    const RELATIVE_TIME_UNITS_RU = { justNow: 'только что', minute: 'м', hour: 'ч', day: 'д', week: 'нед' };
-    const RELATIVE_TIME_UNITS_EN = { justNow: 'just now', minute: 'm', hour: 'h', day: 'd', week: 'w' };
 
     /** Единицы для интерфейса — следуют языку панели, а не языку ролевой. */
     function getUiRelativeTimeUnits() {
@@ -6834,12 +4781,7 @@ sketch or construction lines.`,
     }
 
     function formatRelativeTime(minutes, units = getUiRelativeTimeUnits()) {
-        const m = Math.max(0, Math.round(minutes));
-        if (m < 1) return units.justNow;
-        if (m < 60) return `${m}${units.minute}`;
-        if (m < 60 * 24) return `${Math.floor(m / 60)}${units.hour}`;
-        const days = Math.floor(m / (60 * 24));
-        return days < 7 ? `${days}${units.day}` : `${Math.floor(days / 7)}${units.week}`;
+        return formatRelativeTimeCore(minutes, units);
     }
 
     // Насколько пост стар относительно самого свежего события в ленте
@@ -6847,11 +4789,6 @@ sketch or construction lines.`,
         if (typeof post?.rpMinutes !== 'number') return post?.time || '';
         const newest = feedPosts.reduce((max, p) => (typeof p?.rpMinutes === 'number' && p.rpMinutes > max ? p.rpMinutes : max), rpClock);
         return formatRelativeTime(newest - post.rpMinutes, units);
-    }
-
-    function countRepliesDeep(replies) {
-        if (!Array.isArray(replies)) return 0;
-        return replies.reduce((sum, r) => sum + 1 + countRepliesDeep(r?.replies), 0);
     }
 
     /**
@@ -6914,20 +4851,7 @@ sketch or construction lines.`,
         if (changed) saveFeed();
     }
 
-    function renderThreadAvatar(thread, size = 48, extraClass = '') {
-        const cls = `nova-profile-avatar ${extraClass}`.trim();
-        const box = `width:${size}px;height:${size}px;min-width:${size}px;`;
-
-        if (thread?.avatar) {
-            return `<img src="${escapeHtml(thread.avatar)}" class="${cls}" style="${box}object-fit:cover;">`;
-        }
-
-        const inner = thread?.isGroup
-            ? `<i class="fa-solid fa-user-group" style="font-size:${Math.round(size * 0.4)}px;"></i>`
-            : (thread?.name || '?').charAt(0).toUpperCase();
-
-        return `<div class="${cls}" style="${box}background-color:${safeColor(thread?.color, '#333')};color:white;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:${Math.round(size * 0.42)}px;">${inner}</div>`;
-    }
+    const renderThreadAvatar = (thread, size = 48, extraClass = '') => markup.renderThreadAvatar(thread, size, extraClass);
 
     // Подпись под названием: у человека — хэндл, у группы он бессмысленный, показываем состав
     function describeThreadSubtitle(thread) {
@@ -6941,55 +4865,11 @@ sketch or construction lines.`,
      * В групповой беседе подпись рисуется отдельно, поэтому такой префикс это мусор.
      */
     // Склонение: 1 сообщение, 2 сообщения, 5 сообщений
-    /**
-     * Число + слово в верном числе — для интерфейса, не для языка ролевой (там
-     * пишет модель, ей это не нужно). Русский склоняется в три формы (1/2-4/5+),
-     * английский — только singular/plural, поэтому формы разные, а не перевод одной.
-     * @param {{ru: [string,string,string], en: [string,string]}} forms
-     */
+    /** Число со склонённым словом — по языку панели (логика в lib/text-utils.js). */
     function pluralUi(count, forms) {
-        if (getUiLanguage() === 'en') {
-            const [singular, plural] = forms.en;
-            return `${count} ${count === 1 ? singular : plural}`;
-        }
-        const [one, few, many] = forms.ru;
-        const n = Math.abs(count) % 100;
-        const n1 = n % 10;
-        let word = many;
-        if (n > 10 && n < 20) word = many;
-        else if (n1 > 1 && n1 < 5) word = few;
-        else if (n1 === 1) word = one;
-        return `${count} ${word}`;
+        return pluralForms(count, forms, getUiLanguage());
     }
 
-    /**
-     * Модель нередко впихивает в одно поле text целую перепалку:
-     * «реплика. [@kid]: ответ. [@fogel]: ещё ответ». Режем это на отдельные сообщения,
-     * иначе весь диалог показывается одним пузырём от одного отправителя.
-     * @returns {{handle: string|null, text: string}[]}
-     */
-    function splitMultiSpeakerText(text) {
-        const raw = String(text || '').trim();
-        if (!raw) return [];
-
-        const marker = /\[\s*@([\w.]+)\s*\]\s*:\s*/g;
-        const parts = [];
-        let lastIndex = 0;
-        let pendingHandle = null;
-        let match;
-
-        while ((match = marker.exec(raw)) !== null) {
-            const chunk = raw.slice(lastIndex, match.index).trim();
-            if (chunk) parts.push({ handle: pendingHandle, text: chunk });
-            pendingHandle = `@${match[1]}`;
-            lastIndex = marker.lastIndex;
-        }
-
-        const tail = raw.slice(lastIndex).trim();
-        if (tail) parts.push({ handle: pendingHandle, text: tail });
-
-        return parts.length ? parts : [{ handle: null, text: raw }];
-    }
 
     /**
      * Приводит ошибку API к понятному тексту. Таверна теряет HTTP-статус и часто отдаёт
@@ -7001,21 +4881,7 @@ sketch or construction lines.`,
      * Единственная работа тут — вытащить причину из обёртки ST («API request failed»).
      */
     function describeApiError(error) {
-        const cause = String(error?.cause?.message || '').trim();
-        const own = String(error?.message || error || '').trim();
-        const raw = cause || own;
-        if (!raw) return t('Провайдер не вернул текста ошибки — смотрите консоль Таверны.');
-        return raw;
-    }
-
-    function stripInlineSenderPrefix(text, handle = '') {
-        let result = String(text || '').trim();
-        result = result.replace(/^\[\s*@?[\w.]+\s*\]\s*:\s*/i, '');
-        if (handle) {
-            const bare = String(handle).replace(/^@/, '');
-            result = result.replace(new RegExp(`^@?${escapeRegex(bare)}\\s*:\\s*`, 'i'), '');
-        }
-        return result.trim();
+        return describeApiErrorCore(error, t('Провайдер не вернул текста ошибки — смотрите консоль Таверны.'));
     }
 
     // ─── Стикеры ──────────────────────────────────────────────────────────────
@@ -7034,11 +4900,7 @@ sketch or construction lines.`,
         if (!ctx?.extensionSettings) return { enabled: false, packs: [] };
         if (!ctx.extensionSettings.NOVA) ctx.extensionSettings.NOVA = {};
         const store = ctx.extensionSettings.NOVA;
-        if (!store.stickers || typeof store.stickers !== 'object') store.stickers = { enabled: false, packs: [] };
-        const cfg = store.stickers;
-        cfg.enabled = cfg.enabled === true;
-        if (!Array.isArray(cfg.packs)) cfg.packs = [];
-        return cfg;
+        return ensureStickerSettings(store);
     }
 
     function saveStickerSettings() {
@@ -7046,58 +4908,13 @@ sketch or construction lines.`,
         ctx?.saveSettingsDebounced?.();
     }
 
-    /** Паки, из которых сейчас можно отправлять. Пусто — стикеры выключены или их нет. */
     function getUsableStickerPacks() {
-        const cfg = getStickerSettings();
-        if (!cfg.enabled) return [];
-        return cfg.packs.filter(p => p.enabled !== false && Array.isArray(p.stickers) && p.stickers.length);
+        return usableStickerPacks(getStickerSettings());
     }
 
-    const normStickerName = s => String(s ?? '').trim()
-        .replace(/^["'«»“”„]+|["'«»“”„]+$/g, '')
-        .replace(/\s+/g, ' ')
-        .toLowerCase();
-
-    // Копия в самом сообщении: пак могут потом переименовать или удалить,
-    // а отправленный стикер в переписке должен остаться как был
-    const stickerSnapshot = (pack, sticker) => ({
-        packId: pack.id,
-        packName: pack.name,
-        stickerId: sticker.id,
-        name: sticker.name,
-        image: sticker.image,
-    });
-
-    /**
-     * Стикер по имени из ответа модели: сначала точное имя по всем пакам, затем
-     * форма «пак/имя» — её просим, когда одинаковое имя есть в двух паках.
-     */
     function resolveStickerByName(raw) {
-        const wanted = normStickerName(raw);
-        if (!wanted) return null;
-        const packs = getUsableStickerPacks();
-
-        for (const pack of packs) {
-            const hit = pack.stickers.find(s => normStickerName(s.name) === wanted);
-            if (hit) return stickerSnapshot(pack, hit);
-        }
-        const slash = wanted.indexOf('/');
-        if (slash > 0) {
-            const packName = normStickerName(wanted.slice(0, slash));
-            const name = normStickerName(wanted.slice(slash + 1));
-            const pack = packs.find(p => normStickerName(p.name) === packName);
-            const hit = pack?.stickers.find(s => normStickerName(s.name) === name);
-            if (hit) return stickerSnapshot(pack, hit);
-        }
-        return null;
+        return findStickerByName(raw, getUsableStickerPacks());
     }
-
-    // Только своя картинка: внешние ссылки (http…) стикер не загружает
-    const stickerSrc = path => {
-        const p = String(path || '').trim();
-        if (!isLocalImagePath(p)) return '';
-        return (p.startsWith('data:') || p.startsWith('/')) ? p : `/${p}`;
-    };
 
     function loadImageElement(src) {
         return new Promise((resolve, reject) => {
@@ -7189,17 +5006,7 @@ sketch or construction lines.`,
     }
 
     function stickerNameFromFile(fileName, taken) {
-        const base = String(fileName || '')
-            .replace(/\.[^.]+$/, '')
-            .replace(/[_-]+/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, NOVA_STICKER_NAME_MAX) || t('стикер');
-        let name = base;
-        for (let n = 2; taken.has(normStickerName(name)); n++) {
-            name = `${base.slice(0, NOVA_STICKER_NAME_MAX - 3)} ${n}`;
-        }
-        return name;
+        return stickerNameFromFileCore(fileName, taken, { fallback: t('стикер'), max: NOVA_STICKER_NAME_MAX });
     }
 
     // Пути листов уникальны (в имени файла время сохранения) — кэш не устаревает
@@ -7242,10 +5049,7 @@ sketch or construction lines.`,
         };
     }
 
-    function renderStickerMessage(sticker) {
-        const name = escapeHtml(sticker?.name || '');
-        return `<img class="nova-dm-sticker" src="${escapeHtml(stickerSrc(sticker?.image))}" alt="${name}" title="${name}" loading="lazy" draggable="false">`;
-    }
+    const renderStickerMessage = (sticker) => markup.renderStickerMessage(sticker);
 
     // ── Выбор стикера в переписке — он же единственное место настроек ──
     //
@@ -7389,7 +5193,7 @@ sketch or construction lines.`,
         if (!d) return;
         const full = d.stickers.length >= NOVA_STICKERS_PER_PACK;
         $('#nova-sticker-pack-count').text(` (${d.stickers.length}/${NOVA_STICKERS_PER_PACK})`);
-        $('#nova-sticker-pack-add').prop('disabled', full).css('opacity', full ? 0.5 : 1);
+        $('#nova-sticker-pack-add').prop('disabled', full);
 
         const $grid = $('#nova-sticker-pack-grid').empty();
         if (!d.stickers.length) {
@@ -7535,78 +5339,6 @@ sketch or construction lines.`,
     // Фон — самый частый цвет по краю картинки. Стирается всё, что похоже на него и
     // соединено с краем (или вообще всё похожее — галочка «и внутри контура»).
     // Без нейросети: мгновенно и офлайн, но только для однотонного фона.
-
-    /** Цвет фона: самый частый по краю, с округлением — шум JPEG не дробит его на оттенки. */
-    function dominantEdgeColor(d, w, h) {
-        const counts = new Map();
-        let best = -1;
-        let bestN = 0;
-        const add = (x, y) => {
-            const i = (y * w + x) * 4;
-            if (d[i + 3] < 16) return;
-            const key = ((d[i] >> 3) << 10) | ((d[i + 1] >> 3) << 5) | (d[i + 2] >> 3);
-            const n = (counts.get(key) || 0) + 1;
-            counts.set(key, n);
-            if (n > bestN) { bestN = n; best = i; }
-        };
-        for (let x = 0; x < w; x++) { add(x, 0); add(x, h - 1); }
-        for (let y = 1; y < h - 1; y++) { add(0, y); add(w - 1, y); }
-        return best < 0 ? null : [d[best], d[best + 1], d[best + 2]];
-    }
-
-    /**
-     * @param {ImageData} src исходник, не меняется
-     * @param {number} tolPct 0–50: насколько далёкие от фона оттенки тоже считать фоном
-     * @param {boolean} everywhere стирать похожий цвет везде, а не только связанный с краем
-     */
-    function eraseBackground(src, tolPct, everywhere) {
-        const w = src.width;
-        const h = src.height;
-        const s = src.data;
-        const out = new ImageData(new Uint8ClampedArray(s), w, h);
-        const d = out.data;
-        const bg = dominantEdgeColor(s, w, h);
-        if (!bg) return out;
-
-        const tol = 441.7 * tolPct / 100;
-        const soft = Math.max(10, tol * 0.6);
-        const dist = i => Math.hypot(s[i] - bg[0], s[i + 1] - bg[1], s[i + 2] - bg[2]);
-        const passable = p => s[p * 4 + 3] < 16 || dist(p * 4) <= tol;
-        const isBg = new Uint8Array(w * h);
-
-        if (everywhere) {
-            for (let p = 0; p < w * h; p++) if (passable(p)) isBg[p] = 1;
-        } else {
-            const stack = [];
-            const seed = p => { if (!isBg[p] && passable(p)) { isBg[p] = 1; stack.push(p); } };
-            for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
-            for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
-            while (stack.length) {
-                const p = stack.pop();
-                const x = p % w;
-                const y = (p / w) | 0;
-                if (x > 0) seed(p - 1);
-                if (x < w - 1) seed(p + 1);
-                if (y > 0) seed(p - w);
-                if (y < h - 1) seed(p + w);
-            }
-        }
-
-        for (let p = 0; p < w * h; p++) {
-            const i = p * 4;
-            if (isBg[p]) { d[i + 3] = 0; continue; }
-            // Мягкий край: пиксель у вырезанного фона, близкий к нему по цвету, делаем
-            // полупрозрачным — иначе вокруг стикера остаётся светлая кайма
-            const x = p % w;
-            const y = (p / w) | 0;
-            const nearBg = (x > 0 && isBg[p - 1]) || (x < w - 1 && isBg[p + 1]) || (y > 0 && isBg[p - w]) || (y < h - 1 && isBg[p + w]);
-            if (nearBg) {
-                const k = Math.min(1, Math.max(0, (dist(i) - tol) / soft));
-                d[i + 3] = Math.round(d[i + 3] * k);
-            }
-        }
-        return out;
-    }
 
     // ── Окно одного стикера: обрезка и вырез фона ──
     //
@@ -7796,135 +5528,34 @@ sketch or construction lines.`,
      * Служебные пометки на языке ролевой: в чат они попадают как есть.
      */
     function describeDMMessage(msg) {
-        const L = NovaPrompts.rp();
-        const c = L.chat;
-        if (msg?.avatarSuggestion) {
-            const s = msg.avatarSuggestion;
-            const status = s.status === 'accepted' ? c.avatarAccepted
-                : s.status === 'declined' ? c.avatarDeclined
-                : c.avatarPending;
-            return c.avatarSuggested(status);
-        }
-        if (msg?.wallpaperChange) {
-            return c.wallpaperSet;
-        }
-        if (msg?.themeChange) {
-            const theme = getDMTheme(msg.themeChange.themeId);
-            // Названия тем — часть интерфейса и пока только русские; английской
-            // ролевой отдаём id темы («forest»), он и так человекочитаемый
-            return c.themeSet(L.code === 'ru' ? theme.name : theme.id);
-        }
-        if (msg?.sticker) {
-            return c.sticker(msg.sticker.name, msg.sticker.packName);
-        }
-        if (msg?.transfer) {
-            const amount = formatMoney(msg.transfer.amount, msg.transfer.currency, L.locale);
-            const note = String(msg.transfer.note || '').trim();
-            const to = String(msg.transfer.to_name || msg.transfer.to || '').trim();
-            const dir = msg.sender === 'user' ? c.transferOut(amount, to) : c.transferIn(amount);
-            return c.transfer(dir, note);
-        }
-        if (msg?.musicShare?.tracks?.length) {
-            const fromUser = msg.sender === 'user';
-            const list = msg.musicShare.tracks.join(', ');
-            return msg.musicShare.playlistName
-                ? c.playlistShared(fromUser, msg.musicShare.playlistName, list)
-                : c.trackShared(fromUser, list);
-        }
-        const text = String(msg?.text || '').trim();
-        if (!msg?.image) return text;
-        // Полный промпт, а не «прикреплено изображение» без подробностей: модель,
-        // читающая саммари в основном чате, иначе не знает, что именно на фото
-        const imagePrompt = String(msg.imagePrompt || '').trim().replace(/\s+/g, ' ');
-        return text ? c.imageInText(text, imagePrompt) : c.imageOnly(imagePrompt);
+        return describeDMMessageCore(msg, { L: NovaPrompts.rp(), getDMTheme, formatMoney });
     }
 
-    /**
-     * Валюта перевода от персонажа. Модель иногда забывает поле — тогда берём ту,
-     * что уже использовалась в этой переписке, и только в последнюю очередь дефолт интерфейса.
-     */
+    /** Валюта перевода от персонажа (логика в lib/text-utils.js). */
     function resolveTransferCurrency(raw, thread) {
-        const code = String(raw || '').trim().toUpperCase();
-        if (NOVA_CURRENCIES.some(c => c.code === code)) return code;
-
-        for (let i = (thread?.messages?.length || 0) - 1; i >= 0; i--) {
-            const previous = thread.messages[i]?.transfer?.currency;
-            if (previous && NOVA_CURRENCIES.some(c => c.code === previous)) return previous;
-        }
-        return DEFAULT_CURRENCY;
+        return resolveTransferCurrencyCore(raw, thread, NOVA_CURRENCIES, DEFAULT_CURRENCY);
     }
 
     function formatMoney(amount, currency = DEFAULT_CURRENCY, locale = 'ru-RU') {
-        const value = Math.max(0, Math.round(Number(amount) || 0));
-        const symbol = NOVA_CURRENCIES.find(c => c.code === currency)?.symbol || currency;
-        return `${value.toLocaleString(locale)} ${symbol}`;
+        return formatMoneyCore(amount, currency, locale, NOVA_CURRENCIES);
     }
 
     // Перевод рисуем карточкой, а не текстом — это отдельное событие, а не реплика
-    function renderTransferCard(transfer, isUser) {
-        const note = String(transfer?.note || '').trim();
-        // В беседе важно, кому именно ушли деньги — иначе перевод выглядит адресованным всем
-        const toName = String(transfer?.to_name || '').trim();
-        const label = isUser
-            ? (toName ? `${t('Вы отправили')} — ${escapeHtml(toName)}` : t('Вы отправили'))
-            : t('Вам перевели');
-        return `
-            <div class="nova-transfer-card ${isUser ? 'outgoing' : 'incoming'}">
-                <div class="nova-transfer-icon"><i class="fa-solid fa-arrow-${isUser ? 'up' : 'down'}"></i></div>
-                <div style="min-width: 0;">
-                    <div class="nova-transfer-amount">${formatMoney(transfer?.amount, transfer?.currency)}</div>
-                    <div class="nova-transfer-label">${label}</div>
-                    ${note ? `<div class="nova-transfer-note">${escapeHtml(note)}</div>` : ''}
-                </div>
-            </div>
-        `;
-    }
+    const renderTransferCard = (transfer, isUser) => markup.renderTransferCard(transfer, isUser);
 
     // Единая карточка по центру переписки — как системное сообщение «предложить фото
     // профиля» в Телеграме: круглое превью, текст и кнопка «Посмотреть фото» внутри
     // одной плашки, а не пузырь диалога ни от одной из сторон.
-    function renderAvatarSuggestionCard(suggestion, thread) {
-        const name = escapeHtml(thread?.name || '');
-        const text = suggestion.status === 'accepted'
-            ? `${name} ${t('добавил(а) эту фотографию в профиль')}`
-            : suggestion.status === 'declined'
-            ? `${name} ${t('отклонил(а) предложенную фотографию')}`
-            : `${t('Вы предложили')} ${name} ${t('добавить эту фотографию в профиль')}`;
-        return `
-            <div class="nova-avatar-suggestion-card">
-                <div class="nova-avatar-suggestion-photo"><img src="${escapeHtml(suggestion.image)}" alt=""></div>
-                <div class="nova-avatar-suggestion-text">${text}</div>
-                <button type="button" class="nova-avatar-suggestion-view">${t('Посмотреть фото')}</button>
-            </div>
-        `;
-    }
+    const renderAvatarSuggestionCard = (a, b) => markup.renderAvatarSuggestionCard(a, b);
 
     // Та же карточка, что у предложки аватара (переиспользуем классы .nova-avatar-suggestion-*
     // целиком — визуально это тот же стиль уведомления по центру переписки), просто другой
     // текст и без статуса pending/accepted/declined — тут нечего решать, юзер уже поставил обои.
-    function renderWallpaperChangeCard(change, thread) {
-        const name = escapeHtml(thread?.name || '');
-        return `
-            <div class="nova-avatar-suggestion-card">
-                <div class="nova-avatar-suggestion-photo wallpaper"><img src="${escapeHtml(change.image)}" alt=""></div>
-                <div class="nova-avatar-suggestion-text">${t('Вы установили обои в чате с')} ${name}</div>
-                <button type="button" class="nova-avatar-suggestion-view">${t('Посмотреть фото')}</button>
-            </div>
-        `;
-    }
+    const renderWallpaperChangeCard = (a, b) => markup.renderWallpaperChangeCard(a, b);
 
     // Та же карточка-уведомление, но вместо фото — сам свотч темы (её градиент),
     // без кнопки "посмотреть фото" — смотреть тут особо не на что, фон уже виден вокруг.
-    function renderThemeChangeCard(change, thread) {
-        const name = escapeHtml(thread?.name || '');
-        const theme = getDMTheme(change.themeId);
-        return `
-            <div class="nova-avatar-suggestion-card">
-                <div class="nova-avatar-suggestion-photo wallpaper nova-theme-art nova-theme-art-${escapeHtml(theme.id)}" style="background: ${theme.background || 'var(--nova-surface)'};"></div>
-                <div class="nova-avatar-suggestion-text">${t('Вы установили тему')} «${escapeHtml(theme.name)}» ${t('в чате с')} ${name}</div>
-            </div>
-        `;
-    }
+    const renderThemeChangeCard = (a, b) => markup.renderThemeChangeCard(a, b);
 
     // Пикер тем — сетка превьюшек (свотч из фона темы + два кружка цветов пузырей),
     // та же оверлей-механика, что у модалки плейлиста (append/remove из #nova-backdrop).
@@ -7964,6 +5595,7 @@ sketch or construction lines.`,
 
     /** Применяет тему, кладёт уведомление в переписку и зовёт персонажа отреагировать. */
     function applyDMTheme(index, thread, themeId) {
+        chatBridge.scheduleSync(false); // карточки SMS в чате — в цветах переписки
         if ((thread.theme || 'default') === themeId) return;
         thread.theme = themeId;
         thread.messages.push({
@@ -8054,20 +5686,6 @@ sketch or construction lines.`,
         return false;
     }
 
-    /** Тот же формат тега, что у фото и симпатии: <span data-nova-avatar-decision='{...}'></span> */
-    function extractAvatarDecisionTag(text) {
-        const source = String(text || '');
-        if (!source.includes('data-nova-avatar-decision')) return null;
-
-        const found = extractSpanTagJson(source, 'data-nova-avatar-decision');
-        if (!found) return null;
-
-        // См. parseTagJson: сперва как есть, нормализация — запасным вариантом
-        const data = parseTagJson(found.json);
-        if (!data) return null;
-        return { tag: found.tag, data, source: found.source };
-    }
-
     /**
      * Разбирает решение по предложенному аватару, вычищает тег из текста, при
      * согласии применяет новый аватар. Ищет ПОСЛЕДНЕЕ нерешённое предложение в
@@ -8098,11 +5716,12 @@ sketch or construction lines.`,
         for (const post of feedPosts.slice(0, limit)) {
             if (!post) continue;
             const text = String(post.text || '').replace(/\s+/g, ' ').trim();
-            if (!text) continue;
+            const extras = describePostExtras(post);
+            if (!text && !extras) continue;
             const isUser = normHandle(post.handle) === normHandle(userHandle);
             const image = post.image ? ' [with image]' : '';
             // Маркер должен дословно совпадать с тем, на который ссылается промпт ЛС
-            lines.push(`${isUser ? ">>> PLAYER'S POST" : post.handle}: ${text.slice(0, 200)}${image}`);
+            lines.push(`${isUser ? ">>> PLAYER'S POST" : post.handle}: ${text.slice(0, 200)}${image}${extras}`);
         }
         return lines.join('\n');
     }
@@ -8166,6 +5785,7 @@ sketch or construction lines.`,
             await generateDMResponseInner(index, imageDataUrl, thread, userCommand);
         } finally {
             dmGenerationInFlight.delete(key);
+            chatBridge.scheduleFlush();
             syncDMSendButton(thread);
         }
     }
@@ -8197,8 +5817,8 @@ sketch or construction lines.`,
                 return `${senderName}: ${describeDMMessage(m)}`;
             }).join('\n');
 
-            const chatContext = await getChatContext();
-            prompt = NovaPrompts.generateGroupDMReply(profileInfo, messageHistory, chatContext, userInfo, thread.name, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm') + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction);
+            const chatContext = await getChatContext(thread);
+            prompt = NovaPrompts.generateGroupDMReply(profileInfo, messageHistory, chatContext, userInfo, thread.name, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm', thread.isGroup ? thread.participants : [thread.handle]) + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction + buildDMFreshness(thread));
         } else {
             const profile = activeProfiles.find(ap => ap.handle.toLowerCase() === thread.handle.toLowerCase());
             
@@ -8210,8 +5830,8 @@ sketch or construction lines.`,
                 return `${m.sender === 'user' ? userProfile.handle : thread.handle}: ${describeDMMessage(m)}`;
             }).join('\n');
 
-            const chatContext = await getChatContext();
-            prompt = NovaPrompts.generateDMReply(profileInfo, messageHistory, chatContext, userInfo, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm') + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction);
+            const chatContext = await getChatContext(thread);
+            prompt = NovaPrompts.generateDMReply(profileInfo, messageHistory, chatContext, userInfo, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm', thread.isGroup ? thread.participants : [thread.handle]) + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction + buildDMFreshness(thread));
         }
 
         // Add a loading indicator in the thread
@@ -8444,7 +6064,8 @@ sketch or construction lines.`,
         for (const post of feedPosts.slice(0, limit)) {
             if (!post) continue;
             const text = String(post.text || '').replace(/\s+/g, ' ').trim();
-            if (text) lines.push(`${post.handle}: ${text.slice(0, 160)}`);
+            const extras = describePostExtras(post);
+            if (text || extras) lines.push(`${post.handle}: ${text.slice(0, 160)}${extras}`);
             for (const reply of (post.replies || []).slice(0, 2)) {
                 const replyText = String(reply?.text || '').replace(/\s+/g, ' ').trim();
                 if (replyText) lines.push(`  ${reply.handle}: ${replyText.slice(0, 100)}`);
@@ -8453,8 +6074,36 @@ sketch or construction lines.`,
         return lines.join('\n');
     }
 
+    // Окно «Новый пост» (lib/composer.js) — создаётся вместе с панелью, в bindPanelEvents
+    let postComposer = null;
+
+    /** Поля картинки поста — то, что переезжает из черновика в пост и обратно. */
+    function pickPostPhoto(item) {
+        if (!item?.image) return null;
+        const photo = { image: item.image, thumbnail: item.thumbnail || item.image };
+        // Своя фотка: промпта генерации нет, перегенерировать и листать версии нечего
+        if (item.userPhoto) return { ...photo, userPhoto: true };
+        if (item.imagePrompt) photo.imagePrompt = item.imagePrompt;
+        if (item.imageVersions) {
+            photo.imageVersions = item.imageVersions;
+            photo.imageVersionIndex = item.imageVersionIndex || 0;
+        }
+        return photo;
+    }
+
+    /** Файл картинки → data URL: без него модель не увидит фото и отреагирует вслепую. */
+    async function readPostPhoto(path) {
+        try {
+            return `data:image/jpeg;base64,${await referenceToBase64(path)}`;
+        } catch (e) {
+            console.warn('[NOVA] Не удалось прочитать фото поста', e);
+            return '';
+        }
+    }
+
     async function generateFeed(userPostText = null, attachment = {}) {
-        const { imagePath = '', imageThumb = '', imageDataUrl = '' } = attachment || {};
+        const { photo = null, imageDataUrl = '', music = null, poll = null } = attachment || {};
+        const hasUserPost = !!(userPostText || photo || music || poll);
         const $container = $('#nova-feed-container');
         if ($('#nova-feed-loader').length) return; // Prevent multiple clicks
         const $loader = $(`<div id="nova-feed-loader" class="nova-loading" style="padding: 16px; border-bottom: 1px solid var(--nova-border); display: flex; justify-content: center; gap: 12px; align-items: center;"><i class="fa-solid fa-spinner fa-spin nova-spinner" style="font-size: 20px; color: var(--nova-accent);"></i><span style="color: var(--nova-text-muted);">${t('Генерация ленты...')}</span></div>`);
@@ -8469,12 +6118,13 @@ sketch or construction lines.`,
 
         const profilesInfo = activeProfiles.map(p => promptProfileLine(p, { bullet: true })).join('\n');
 
-        const chatContext = await getChatContext();
+        // Эти сообщения уйдут ниже отдельным блоком — из текста чата их строки убираем
+        const chatContext = await getChatContext({ messages: dmThreads.flatMap(thread => (thread.messages || []).slice(-RECENT_DMS)) });
         const userHandle = activeProfiles.find(ap => ap.isUser)?.handle || '@user';
         
         const recentDMsContext = dmThreads.map(t => {
             if (!t.messages || t.messages.length === 0) return null;
-            const msgs = t.messages.slice(-4).map(m => `[${m.sender === 'user' ? userHandle : (m.sender_handle || t.handle)}]: ${describeDMMessage(m)}`).join('\n');
+            const msgs = t.messages.slice(-RECENT_DMS).map(m => `[${m.sender === 'user' ? userHandle : (m.sender_handle || t.handle)}]: ${describeDMMessage(m)}`).join('\n');
             // Групповые беседы называем по имени и перечисляем состав — иначе модель
             // не знает, что это группа, и пишет в неё как в личку
             const header = t.isGroup
@@ -8488,11 +6138,14 @@ sketch or construction lines.`,
         // С конкретным userPostText вся пачка — реакции НА этот пост (создание поста,
         // «Перегенерировать»), а не обычное обновление ленты вперемешку с чужими темами —
         // строгий фильтр релевантности тут только душит тег, который и так уместен почти всегда
-        const relTarget = userPostText ? 'feed-reaction' : 'feed';
-        const prompt = NovaPrompts.generateFeed(profilesInfo, chatContext, userPostText, userHandle, recentDMsContext, recentPostsContext, !!imagePath, buildImageInstruction('feed') + buildRelationshipInstruction(userHandle, relTarget) + buildMusicInstruction());
+        const relTarget = hasUserPost ? 'feed-reaction' : 'feed';
+        const prompt = NovaPrompts.generateFeed(profilesInfo, chatContext, userPostText, userHandle, recentDMsContext, recentPostsContext, !!photo, buildImageInstruction('feed') + buildRelationshipInstruction(userHandle, relTarget) + buildMusicInstruction() + buildFeedFreshness(userHandle, relTarget), { music, poll });
 
         try {
+            const startedIn = loadedFeedChatId;
             const data = await callAIForJson(prompt, imageDataUrl ? [imageDataUrl] : [], d => d && d.posts);
+            // Пока модель писала, открыли другой чат — его ленту чужими постами не трогаем
+            if (loadedFeedChatId !== startedIn) throw new Error(t('чат сменился, посты не добавлены'));
 
             const batchId = Date.now();
 
@@ -8501,7 +6154,8 @@ sketch or construction lines.`,
             const elapsed = Number(data.elapsed_minutes);
             rpClock += Number.isFinite(elapsed) && elapsed >= 0 ? Math.min(elapsed, 60 * 24 * 30) : 60;
 
-            const newPosts = data.posts.filter(p => p && typeof p === 'object').map(p => {
+            const rawPosts = data.posts.filter(p => p && typeof p === 'object');
+            const newPosts = rawPosts.map(p => {
                 const profile = resolveAuthorProfile(p.author_handle ?? p.authorHandle ?? p.handle, activeProfiles, p.name);
                 const replies = mapRepliesRecursive(p.replies, activeProfiles);
 
@@ -8524,28 +6178,37 @@ sketch or construction lines.`,
                 };
             });
 
-            // Пост юзера модель возвращает первым — к нему и прикрепляем загруженную картинку
-            if (imagePath) {
-                const ownPost = newPosts.find(p => normHandle(p.handle) === normHandle(userHandle));
-                if (ownPost) {
-                    ownPost.image = imagePath;
-                    ownPost.thumbnail = imageThumb || imagePath;
-                    // Своя фотка, не сгенерированная — у неё нет промпта генерации,
-                    // даже если ниже появится imagePrompt (это подпись модели, а не
-                    // инструкция для перерисовки). Кнопке «перегенерировать» тут делать нечего.
-                    ownPost.userPhoto = true;
+            // Пост игрока модель возвращает первым — вложения прикрепляем к нему
+            if (hasUserPost) {
+                let ownIndex = newPosts.findIndex(p => normHandle(p.handle) === normHandle(userHandle));
+                if (ownIndex === -1) {
+                    // Модель забыла его вернуть — восстанавливаем сами, иначе пост пропал бы
+                    const profile = resolveAuthorProfile(userHandle, activeProfiles);
+                    rawPosts.unshift({});
+                    newPosts.unshift({
+                        text: '', likes: 0, retweets: 0, handle: profile.handle, name: profile.name,
+                        avatar: profile.avatar || '', color: profile.color || '#333', replies: [], batchId, rpMinutes: rpClock,
+                    });
+                    ownIndex = 0;
+                }
+                const ownPost = newPosts[ownIndex];
+                // Текст — ровно тот, что написал игрок, а не пересказ модели
+                ownPost.text = userPostText || '';
+                ownPost.rpMinutes = rpClock;
+                if (poll) ownPost.poll = applyPollVotes(poll, rawPosts[ownIndex].poll_votes);
+                if (music) {
+                    ownPost.musicShare = music;
+                    recordSharedTracks(music.tracks);
+                }
+                if (photo) {
+                    Object.assign(ownPost, photo);
                     // Модель уже смотрела на фото, отвечая на пост — просили описание
                     // в том же ответе. Кладём в то же поле, что показывает кнопка
                     // «промпт» у сгенерированных картинок: одна кнопка на все фото.
                     const caption = String(ownPost.image_caption || '').trim();
-                    if (caption) ownPost.imagePrompt = caption;
-                    delete ownPost.image_caption;
+                    if (photo.userPhoto && caption) ownPost.imagePrompt = caption;
                 }
-                else if (newPosts.length) {
-                    newPosts[0].image = imagePath;
-                    newPosts[0].thumbnail = imageThumb || imagePath;
-                    newPosts[0].userPhoto = true;
-                }
+                delete ownPost.image_caption;
             }
 
             // Фото от персонажей. Пост игрока пропускаем: его картинку выбирает он сам.
@@ -8581,7 +6244,9 @@ sketch or construction lines.`,
 
             // Текст показываем сразу, не дожидаясь картинок: пользователь читает ленту,
             // пока фото ещё генерируются на её местах.
-            feedPosts = [...newPosts.reverse(), ...feedPosts];
+            // Свежие сверху — по времени поста, а не по порядку в ответе модели
+            newPosts.sort((a, b) => b.rpMinutes - a.rpMinutes);
+            feedPosts = [...newPosts, ...feedPosts];
             saveFeed();
             renderFeed();
             $loader.remove();
@@ -8680,10 +6345,8 @@ sketch or construction lines.`,
             console.error("[NOVA] AI processing failed", e);
             toastr.error(t("Ошибка генерации:") + " " + describeApiError(e));
             $loader.remove();
-            if (userPostText) {
-                $('#nova-create-post-input').val(userPostText);
-                $('#nova-view-create-post').addClass('active');
-            }
+            // Пост не ушёл — возвращаем его в окно вместе с вложениями
+            if (hasUserPost) postComposer?.restore({ text: userPostText || '', photo, music, poll });
         }
         $loader.remove();
         renderFeed();
@@ -8782,21 +6445,6 @@ sketch or construction lines.`,
     // Раскладку (display/position/transform/opacity) не трогаем — её меняют show/hide и анимации.
     const NOVA_VISUAL_PROP = /^(color|caret-color|accent-color|background(-[a-z-]+)?|border(-[a-z-]+)?|outline(-[a-z-]+)?|box-shadow|text-shadow|font(-[a-z-]+)?|line-height|letter-spacing|text-transform|text-decoration(-[a-z-]+)?|padding(-[a-z-]+)?|margin(-[a-z-]+)?|width|height|min-width|min-height|max-width|max-height|appearance|-webkit-appearance|filter|-webkit-text-fill-color)$/;
 
-    function splitCssDeclarations(text) {
-        const parts = [];
-        let buf = '', depth = 0, quote = null;
-        for (const ch of text) {
-            if (quote) { buf += ch; if (ch === quote) quote = null; continue; }
-            if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
-            if (ch === '(') depth++;
-            else if (ch === ')') depth--;
-            if (ch === ';' && depth === 0) { if (buf.trim()) parts.push(buf.trim()); buf = ''; continue; }
-            buf += ch;
-        }
-        if (buf.trim()) parts.push(buf.trim());
-        return parts;
-    }
-
     // Через строку, а не el.style: у шорткатов с var() CSSOM отдаёт пустые лонгхенды,
     // и перезапись через setProperty стёрла бы, например, рамку целиком
     function promoteInlineStyles(el) {
@@ -8848,660 +6496,10 @@ sketch or construction lines.`,
         return getUiLanguage() === 'en' ? 'en-US' : 'ru-RU';
     }
 
-    function normalizeWs(s) {
-        return String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
-    }
-
-    /** RU (нормализованный) -> EN. Ключ отсутствует — строка остаётся русской. */
-    const NOVA_UI_DICT = {
-        // Навигация шапки
-        'Главная': 'Home',
-        'Персонажи': 'Characters',
-        'Сообщения': 'Messages',
-        'Галерея': 'Gallery',
-        'Отношения': 'Relationships',
-        'Память': 'Memory',
-        'Настройки': 'Settings',
-        'Закрыть': 'Close',
-        // Плашка «сейчас играет»
-        'Предыдущий': 'Previous',
-        'Пауза/Play': 'Pause/Play',
-        'Следующий': 'Next',
-        'Скрыть и поставить на паузу': 'Hide and pause',
-        // Лента
-        'Отмена': 'Cancel',
-        'Удалить (0)': 'Delete (0)',
-        'Удалить посты': 'Delete posts',
-        'Лента ожидает постов...': 'The feed is waiting for posts...',
-        // Персонажи/NPC
-        'Мои персоны': 'My personas',
-        'Создать персону': 'Create persona',
-        'Удалить персону': 'Delete persona',
-        'Персонажи чата': 'Chat characters',
-        'Загрузка персонажей...': 'Loading characters...',
-        'Архив папок из других чатов': 'Archive of folders from other chats',
-        'Архив': 'Archive',
-        'Создать НПС': 'Create NPC',
-        'Создать папку': 'Create folder',
-        'Сгенерировать NPC': 'Generate NPC',
-        'Сгенерировать': 'Generate',
-        // Память (История)
-        'Память ИИ (Журнал контекста)': 'AI Memory (Context Log)',
-        'Здесь показаны все невидимые блоки, внедрённые в текущий чат. Зелёные — пересказ от модели, голубые — дословная переписка. Их можно изменять, удалять и переходить к нужному сообщению.':
-            'Shown here are all the invisible blocks injected into the current chat. Green — a model summary, blue — a verbatim transcript. They can be edited, deleted, and jumped to.',
-        'Синхронизация с чатом': 'Sync with chat',
-        'Незаметно сохраняет события соцсети (посты и личные сообщения) в основной чат, чтобы персонажи не забывали о ваших действиях здесь. К обоим способам прикладывается расшифровка ников — кто из них какой персонаж и кто из них вы.':
-            'Quietly saves social feed events (posts and private messages) into the main chat, so characters don’t forget what you did here. Both methods attach a handle legend — which account is which character, and which one is you.',
-        'Размер пересказа': 'Summary size',
-        'Краткий (1-2 предложения)': 'Short (1-2 sentences)',
-        'Средний (3-4 предложения)': 'Medium (3-4 sentences)',
-        'Подробный (с цитатами из личек)': 'Detailed (with DM quotes)',
-        'Пересказать в чат': 'Summarize into chat',
-        'Вставить перепиской': 'Insert as transcript',
-        '«Пересказать» — модель сжимает события в выжимку, тратит генерацию. «Перепиской» — посты и реплики уходят в чат дословно, без обращения к модели и без потери деталей.':
-            '"Summarize" — the model compresses events into a digest; costs a generation. "As transcript" — posts and replies go into the chat verbatim, no model call, no lost detail.',
-        'Резервные копии ленты этого чата': 'Feed backups for this chat',
-        'Снимок сохраняется автоматически при каждом открытии этого чата, если лента с прошлого раза изменилась — до 5 штук. Если лента или переписка вдруг пропали, можно откатиться сюда.':
-            'A snapshot is saved automatically every time this chat opens, if the feed changed since last time — up to 5 of them. If the feed or a DM ever disappears, you can roll back here.',
-        'Пока нет резервных копий для этого чата.': 'No backups for this chat yet.',
-        'Восстановить': 'Restore',
-        'постов': 'posts',
-        'переписок': 'threads',
-        'Восстановить снимок от': 'Restore the snapshot from',
-        'Текущее состояние ленты и переписки в этом чате будет заменено.': 'The current feed and DMs in this chat will be replaced.',
-        'Лента восстановлена из резервной копии': 'Feed restored from backup',
-        // Настройки
-        'Настройки генерации': 'Generation settings',
-        'Профиль соединения API': 'API connection profile',
-        'Обновить профили': 'Refresh profiles',
-        'Язык ролевой': 'Roleplay language',
-        'Русский': 'Russian',
-        'На каком языке персонажи пишут посты и сообщения, и на каком события уходят в чат. Уже написанное не переводится.':
-            'The language characters write posts and messages in, and the language events are inserted into the chat in. Already-written text is not translated.',
-        'Язык интерфейса': 'Interface language',
-        'Язык самой панели NOVA — вкладки, кнопки, подсказки. Не влияет на язык ролевой выше.':
-            'The language of the NOVA panel itself — tabs, buttons, hints. Does not affect the roleplay language above.',
-        'Глубина контекста (сообщений):': 'Context depth (messages):',
-        'Лимит токенов генерации:': 'Generation token limit:',
-        'Память ленты (постов в промпт):': 'Feed memory (posts in prompt):',
-        'Память переписки (сообщений в промпт):': 'DM memory (messages in prompt):',
-        'Сколько прошлого уходит модели в запрос. Чем больше — тем лучше она помнит, но тем толще промпт: если ловите 429 или обрывы ответа на длинных переписках, уменьшите. 0 — без ограничения.':
-            'How much past context goes into the request. More means better memory but a bigger prompt: if you get 429s or cut-off replies on long threads, lower it. 0 = no limit.',
-        'Рассуждения (Thinking)': 'Reasoning (Thinking)',
-        'Уровень рассуждений:': 'Reasoning level:',
-        'Не вмешиваться (как в Таверне)': "Don't interfere (as in Tavern)",
-        'Отключены': 'Disabled',
-        'Авто': 'Auto',
-        'Минимальные': 'Minimal',
-        'Поверхностные': 'Light',
-        'Обычные': 'Normal',
-        'Подробные': 'Detailed',
-        'Максимальные': 'Maximum',
-        '«Не вмешиваться» — NOVA не трогает рассуждения вообще, решают пресет профиля и настройки Таверны.':
-            '"Don’t interfere" — NOVA leaves reasoning alone entirely; the connection profile’s preset and Tavern’s own settings decide.',
-        'Начинать ответ с:': 'Start reply with:',
-        'берётся из Таверны': 'taken from Tavern',
-        'Ответ преднаполняется этим текстом, и модель вынуждена начать с размышлений, а не сразу с JSON. Блок вырезается перед разбором JSON, в ленту не попадает.':
-            'The reply is prefilled with this text, forcing the model to start with reasoning instead of jumping straight to JSON. The block is cut out before the JSON is parsed — it never reaches the feed.',
-        'Пусто — подхватывается значение из Таверны (Форматирование → Разное).': 'Empty — picks up the value from Tavern (Formatting → Miscellaneous).',
-        'Авто-парсинг рассуждений': 'Auto-parse reasoning',
-        'Вырезать блок между префиксом и суффиксом до разбора JSON. Оба поля должны быть заполнены. Выключишь — размышления уедут в парсер и сломают ленту.':
-            'Cut out the block between the prefix and suffix before parsing JSON. Both fields must be filled in. Turn this off and reasoning text leaks into the parser and breaks the feed.',
-        'Префикс': 'Prefix',
-        'Суффикс': 'Suffix',
-        'Промпт думалки (по пунктам)': 'Thinking prompt (itemized)',
-        'Что именно обдумать внутри блока. Работает только вместе с полем «Начинать ответ с» — без него модели нечего закрывать.':
-            'What exactly to think through inside the block. Only works together with "Start reply with" — without it, the model has nothing to close.',
-        'Инструкция про размышления в промпте': 'Reasoning instruction in the prompt',
-        'Например: думай мало, экономь токены': 'e.g.: think little, save tokens',
-        'Дописывается в конец каждого промпта NOVA.': 'Appended to the end of every NOVA prompt.',
-        'Отправлять карту персонажа': 'Send character card',
-        'Отправлять персону пользователя': 'Send user persona',
-        'Отправлять World Info (книги)': 'Send World Info (lorebooks)',
-        'Отправлять авторские заметки': "Send author's notes",
-        'Заметка чата и заметка, привязанная к персонажу.': "The chat note and the note attached to the character.",
-        'Хранилище': 'Storage',
-        'Проверить и сжать': 'Check and compact',
-        'Сохранить настройки': 'Save settings',
-        // ЛС (заглушка)
-        'Здесь будут личные сообщения...': 'Private messages will appear here...',
-        // Галерея
-        'Скрыть фото, присланные юзером': 'Hide photos sent by the user',
-        'Все': 'All',
-        'Настройки генерации изображений': 'Image generation settings',
-        // Отношения
-        'Кого отслеживать': 'Who to track',
-        'Отмеченные герои сами решают, как меняется симпатия — по ходу ленты и переписки, без вашего участия.':
-            'Checked characters decide for themselves how affinity shifts — through the feed and DMs, without your input.',
-        // Генерация изображений (оверлей)
-        'Назад': 'Back',
-        'Генерация изображений': 'Image generation',
-        'Персонажи могут прикладывать фото': 'Characters can attach photos',
-        'Модель сама решает, когда персонажу есть что показать, и описывает кадр. Картинка рисуется отдельным запросом к выбранному ниже профилю.':
-            'The model decides on its own when a character has something to show, and describes the shot. The image is rendered as a separate request to the profile chosen below.',
-        'Всё на этом экране сохраняется сразу, отдельная кнопка «Сохранить» не нужна.': 'Everything on this screen saves immediately — no separate "Save" button needed.',
-        'Прикрепить изображение': 'Attach image',
-        'Выбрать ответы для удаления': 'Select replies to delete',
-        'Максимум фото за генерацию:': 'Max photos per generation:',
-        'Потолок на одну генерацию ленты или ответа в личке.': 'The cap for one feed generation or one DM reply.',
-        'Кому можно слать фото': 'Who can send photos',
-        'Всем': 'Everyone',
-        'Никому': 'No one',
-        'Новые персонажи и NPC умеют слать фото сразу. Снимите галочку, чтобы случайный NPC не расходовал лимит вместо тех, кто важен в сцене.':
-            'New characters and NPCs can send photos right away. Uncheck this so a random NPC doesn’t spend the budget instead of whoever actually matters in the scene.',
-        'Профиль подключения': 'Connection profile',
-        'Брать подключение из расширения sillyimages': 'Use the connection from the sillyimages extension',
-        'Создать профиль': 'Create profile',
-        'Удалить профиль': 'Delete profile',
-        'Настройки профиля': 'Profile settings',
-        'Название': 'Name',
-        'Например: nano-banana': 'e.g.: nano-banana',
-        'Тип API': 'API type',
-        'URL эндпоинта': 'Endpoint URL',
-        'API-ключ': 'API key',
-        'Модель': 'Model',
-        'Подтянуть список моделей': 'Fetch model list',
-        'Соотношение сторон по умолчанию': 'Default aspect ratio',
-        'Берётся только когда модель не указала кадр в теге сама.': "Used only when the model didn't specify the frame in the tag itself.",
-        'Разрешение': 'Resolution',
-        'В отличие от соотношения сторон — принудительное: перебивает то, что попросила модель в теге. Это вопрос цены и качества, а не кадра, и решать его должны вы, а не модель.':
-            'Unlike aspect ratio, this one is forced — it overrides whatever the model asked for in the tag. It’s a matter of price and quality, not framing, and that’s your call, not the model’s.',
-        'Сохранить профиль': 'Save profile',
-        'Проверить': 'Check',
-        'Промпт и стиль': 'Prompt and style',
-        'Создать промпт': 'Create prompt',
-        'Удалить промпт': 'Delete prompt',
-        'Название промпта': 'Prompt name',
-        'Например: аниме': 'e.g.: anime',
-        'Правила заполнения тега': 'Tag-filling rules',
-        'Типы кадра, порядок описания, что обязательно упомянуть...': 'Shot types, description order, what must be mentioned...',
-        'Сохранить промпт': 'Save prompt',
-        'Стиль изображения': 'Image style',
-        'Создать стиль': 'Create style',
-        'Удалить стиль': 'Delete style',
-        'Загрузить превью': 'Upload preview',
-        'Сохранить стиль': 'Save style',
-        'Референсы внешности': 'Appearance references',
-        'Прикладывать референсы к запросу': 'Attach references to the request',
-        'Добавить референс': 'Add reference',
-        'Архив референсов': 'Reference archive',
-        'Эти референсы сохранены полностью, но в генерацию не уходят. Верните любой, когда снова понадобится.':
-            'These references are fully saved but not sent to generation. Bring any of them back whenever you need it again.',
-        // Модалка удаления
-        'Удаление постов': 'Deleting posts',
-        'Последнюю генерацию': 'Last generation',
-        'Выбрать вручную': 'Select manually',
-        // Плавающие кнопки
-        'Обновить ленту': 'Refresh feed',
-        'Создать пост': 'Create post',
-        // Новое сообщение
-        'Новое сообщение': 'New message',
-        'Создать группу': 'Create group',
-        'Выбрать аватар группы': 'Choose group avatar',
-        'Название группы...': 'Group name...',
-        'Создать': 'Create',
-        // Личный тред
-        'Прикрепить': 'Attach',
-        'Фото': 'Photo',
-        'Перевод': 'Transfer',
-        'Предложить аватар': 'Suggest avatar',
-        'Обои чата': 'Chat wallpaper',
-        'Тема чата': 'Chat theme',
-        'Написать сообщение...': 'Write a message...',
-        'Вставить эту переписку в чат дословно': 'Insert this chat verbatim into the roleplay chat',
-        'Выбрать сообщения для вставки в чат': 'Select messages to insert into the chat',
-        'Выбрать сообщения для удаления': 'Select messages to delete',
-        'Убрать изображение': 'Remove image',
-        'Удалить выбранные': 'Delete selected',
-        'Вставить выбранное': 'Insert selected',
-        'Между выбранными есть непомеченные сообщения': 'There are unmarked messages between the selected ones',
-        'Продолжить': 'Continue',
-        '— в чат они не попадут и будут считаться прочитанными. Продолжить?': "— they won't be inserted into the chat and will be marked as already read. Continue?",
-        // Папка NPC
-        'Переименовать папку': 'Rename folder',
-        'Создать NPC в этой папке': 'Create NPC in this folder',
-        'Выбрать несколько': 'Select multiple',
-        'Включить/Отключить папку в ленте': 'Enable/disable this folder in the feed',
-        'Выбрано: 0': 'Selected: 0',
-        'Переместить выбранных': 'Move selected',
-        'Копировать выбранных': 'Copy selected',
-        'Удалить выбранных': 'Delete selected',
-        'Вернуть стандартных NPC': 'Restore default NPCs',
-        // Новый пост
-        'Опубликовать': 'Post',
-        'Что у вас на уме?': "What's on your mind?",
-        'Изображение': 'Image',
-        // Публичный профиль
-        'Имя': 'Name',
-        '0 постов': '0 posts',
-        'Читать': 'Following',
-        'Описание профиля...': 'Profile bio...',
-        'Посты': 'Posts',
-        'Ответы': 'Replies',
-        // Тред поста
-        'Тред': 'Thread',
-        'Написать ответ...': 'Write a reply...',
-        // Архив папок
-        'Архив (Другие чаты)': 'Archive (Other chats)',
-        // Создание NPC
-        'Шапка профиля': 'Profile banner',
-        'Загрузить шапку': 'Upload banner',
-        'Нажмите, чтобы загрузить': 'Click to upload',
-        'Убрать шапку': 'Remove banner',
-        'Загрузить аватар': 'Upload avatar',
-        'Аватарка НПС': 'NPC avatar',
-        'Цвет заглушки': 'Placeholder color',
-        'Цвет без аватарки': "Color when there's no avatar",
-        'Убрать аватарку': 'Remove avatar',
-        'Папка': 'Folder',
-        'Имя НПС': 'NPC name',
-        'Тэг (@)': 'Tag (@)',
-        'Описание (био)': 'Description (bio)',
-        'Кто это такой?': 'Who is this?',
-        'Стиль постов': 'Posting style',
-        'Например: агрессивный, много смайлов': 'e.g.: aggressive, lots of emojis',
-        'Активен в ленте': 'Active in the feed',
-        'Удалить NPC': 'Delete NPC',
-
-        // ─── Динамические строки (тосты, диалоги подтверждения и т.п.) ──────────
-        'Введите сумму больше нуля.': 'Enter an amount greater than zero.',
-        'Чат пуст, вставлять переписку некуда.': 'The chat is empty, nothing to insert into.',
-        'Нет новых событий для вставки.': 'No new events to insert.',
-        'В чат вставлено': 'Inserted into the chat',
-        'и': 'and',
-        'Переписка': 'Chat',
-        'из переписки с': 'from the chat with',
-        'Удалить': 'Delete',
-        'Это действие необратимо.': 'This action cannot be undone.',
-        'вместе со всеми ответами?': 'along with all its replies?',
-        'вместе со всеми вложенными?': 'along with all its nested replies?',
-        'В этой переписке пока нечего вставлять.': 'Nothing to insert from this chat yet.',
-        'Все сообщения этой переписки уже вставлены в чат.': 'All messages from this chat are already inserted.',
-        'Чат пуст, синхронизация отменена.': 'The chat is empty, sync cancelled.',
-        'Синхронизация контекста NOVA...': 'Syncing NOVA context...',
-        'Нет новых событий для пересказа.': 'No new events to summarize.',
-        'События добавлены в чат как системное сообщение!': 'Events added to the chat as a system message!',
-        'Синхронизация': 'Sync',
-        'Модель вернула пустой пересказ — события остались непрочитанными.': 'The model returned an empty summary — events are still marked unread.',
-        'Не удалось синхронизировать контекст. Ошибка:': 'Failed to sync context. Error:',
-        'Ошибка': 'Error',
-        'ур.': 'lvl.',
-        '✨ Апгрейд отношений!': '✨ Relationship upgrade!',
-        '💔 Кризис отношений': '💔 Relationship crisis',
-        'Уровень отношений сверх 100% — цифра сама больше не растёт, а это продолжает': "Relationship level beyond 100% — the number itself stopped growing, but this keeps going",
-        'Уровень отношений глубже дна — цифра сама больше не падает, а это продолжает': "Relationship level below rock bottom — the number itself stopped falling, but this keeps going",
-        'MoodTube не найден на странице — расширение не установлено или ещё не загрузилось.': "MoodTube wasn't found on the page — the extension isn't installed, or hasn't loaded yet.",
-        'Трек не найден:': 'Track not found:',
-        'Картинка не сгенерирована:': 'Image was not generated:',
-        'Изображение не отправлено модели: главный API это не поддерживает. Выберите профиль подключения.':
-            "The image wasn't sent to the model: the main API doesn't support this. Choose a connection profile.",
-        'Ответ модели оборвался по лимиту токенов — часть постов потеряна. Увеличьте лимит или снизьте «Рассуждения».':
-            "The model's reply was cut off by the token limit — some posts were lost. Raise the limit or lower Reasoning.",
-        'У этой картинки не сохранился промпт — повторить нечем. Перегенерируйте пост целиком.':
-            "This image doesn't have a saved prompt — nothing to retry with. Regenerate the whole post instead.",
-        'Это не изображение.': 'This is not an image.',
-        'Не удалось обработать изображение:': 'Failed to process the image:',
-        'Не удалось скачать картинку:': 'Failed to download the image:',
-        'Промпт скопирован': 'Prompt copied',
-        'Не удалось скопировать промпт': 'Failed to copy the prompt',
-        'Не настроено подключение для генерации': 'No connection profile is configured for generation',
-        'Ошибка:': 'Error:',
-        'Промпт не может быть пустым': 'The prompt cannot be empty',
-        'Провайдер не вернул текста ошибки — смотрите консоль Таверны.': "The provider didn't return an error message — check Tavern's console.",
-        'Ошибка при генерации ответа:': 'Error generating the reply:',
-        'Выберите хотя бы двух участников.': 'Select at least two participants.',
-        'Введите название группы.': 'Enter a group name.',
-        'Группа создана без аватара: не удалось загрузить изображение.': "The group was created without an avatar: the image failed to upload.",
-        'Аватар группы обновлён': 'Group avatar updated',
-        'Не удалось обновить аватар:': 'Failed to update the avatar:',
-        'Не удалось вставить переписку:': 'Failed to insert the transcript:',
-        'Удалено:': 'Deleted:',
-        'Удалено.': 'Deleted.',
-        'Не удалось отправить фото:': 'Failed to send the photo:',
-        'Не удалось установить обои:': 'Failed to set the wallpaper:',
-        'Дождитесь ответа — по этой переписке уже идёт генерация.': 'Wait for the reply — this chat already has a generation in progress.',
-        'Генерация изображений выключена в настройках Nova.': 'Image generation is disabled in NOVA settings.',
-        'Не удалось загрузить изображение:': 'Failed to upload the image:',
-        'Новое сообщение от': 'New message from',
-        'Ошибка в DM:': 'DM error:',
-        'Генерация ленты...': 'Generating feed...',
-        'Нет активных профилей для генерации постов.': 'No active profiles to generate posts for.',
-        'в': 'in',
-        'Ошибка генерации:': 'Generation error:',
-        'ИИ анализирует мир для создания NPC...': 'The AI is analyzing the world to create NPCs...',
-        'Создана папка:': 'Folder created:',
-        'Ошибка при генерации NPC:': 'Error generating NPCs:',
-        'Профиль': 'Profile',
-        'не найден.': 'not found.',
-        'Синтез...': 'Synthesizing...',
-        'Размер пересказа:': 'Summary size:',
-        'Язык ролевой:': 'Roleplay language:',
-        'Список профилей обновлен': 'Profile list refreshed',
-        'изменения сохранены': 'changes saved',
-        'блок удалён': 'block deleted',
-        'Хранилище сжато': 'Storage compacted',
-        'Настройки NOVA сохранены': 'NOVA settings saved',
-        'Нет постов с известной генерацией (старые посты).': 'No posts with known generation data (old posts).',
-        'Последняя генерация удалена.': 'Last generation deleted.',
-        'Персона создана': 'Persona created',
-        'создана': 'created',
-        'Не удалось загрузить референс:': 'Failed to load the reference:',
-        'Без имени': 'Unnamed',
-        '— в архиве.': '— archived.',
-        'В sillyimages не заполнены эндпоинт и ключ — брать оттуда пока нечего.': 'sillyimages has no endpoint and key set — nothing to pull from there yet.',
-        'Сначала создайте профиль подключения для картинок.': 'First create a connection profile for images.',
-        'Загружено моделей:': 'Models loaded:',
-        'сохранён': 'saved',
-        'Профиль работает': 'The profile works',
-        'Промпт': 'Prompt',
-        'Это последний промпт — удалить его нельзя.': "This is the last prompt — it can't be deleted.",
-        'Стиль': 'Style',
-        'Это последний стиль — удалить его нельзя.': "This is the last style — it can't be deleted.",
-        'Не удалось загрузить превью:': 'Failed to load the preview:',
-        'больше не существует — NOVA переключён на Главный API.': 'no longer exists — NOVA switched to the Main API.',
-        'Профиль для': 'Profile for',
-        'сгенерирован! Не забудьте сохранить.': 'generated! Remember to save.',
-        'Профиль персонажа или NPC не найден': 'Character or NPC profile not found',
-        'Изменения отменены': 'Changes discarded',
-        'сохранён!': 'saved!',
-        'Не забудьте сохранить профиль': 'Remember to save the profile',
-        'Не удалось прочитать изображение': 'Failed to read the image',
-        'Имя и юзернейм обязательны': 'Name and username are required',
-        'Папка не найдена': 'Folder not found',
-        'перемещён в': 'moved to',
-        'Изменения сохранены': 'Changes saved',
-        'НПС создан!': 'NPC created!',
-        'удалён': 'deleted',
-        'добавлена в этот чат': 'added to this chat',
-        'удалена': 'deleted',
-        'перемещена в Архив': 'moved to Archive',
-        'Название не может быть пустым.': 'The name cannot be empty.',
-        'Папка переименована': 'Folder renamed',
-        'Перемещено в': 'Moved to',
-        'Скопировано в': 'Copied to',
-        'Возвращено NPC:': 'NPCs returned:',
-        'Копия': 'Copy',
-        'создана в': 'created in',
-        'Отношения с': 'Relationship with',
-        'пересчитаны': 'recalculated',
-        'Не удалось пересчитать:': 'Failed to recalculate:',
-
-        // ─── Ещё динамика: карточки, модалки, плейсхолдеры ──────────────────────
-        'Кому': 'To',
-        'Сумма': 'Amount',
-        'Валюта': 'Currency',
-        'Комментарий': 'Comment',
-        'необязательно': 'optional',
-        'Доллар': 'Dollar',
-        'Евро': 'Euro',
-        'Рубль': 'Ruble',
-        'Фунт': 'Pound',
-        'Юань': 'Yuan',
-        'Иена': 'Yen',
-        'Подтверждение': 'Confirmation',
-        'Пересказ': 'Summary',
-        'Пересказано в чат': 'Summarized into chat',
-        'Вставлено в чат': 'Inserted into chat',
-        'Обычная': 'Default',
-        'Романтика': 'Romance',
-        'Полночь': 'Midnight',
-        'Лес': 'Forest',
-        'Закат': 'Sunset',
-        'Враждебность': 'Hostility',
-        'Неприязнь': 'Dislike',
-        'Нейтралитет': 'Neutral',
-        'Приятели': 'Acquaintances',
-        'Друзья': 'Friends',
-        'Близкие друзья': 'Close friends',
-        'Слушать через MoodTube': 'Listen via MoodTube',
-        'трек': 'track',
-        'треков': 'tracks',
-        'Включить всё': 'Play all',
-        'Плейлист': 'Playlist',
-        'Генерируется': 'Generating',
-        'В очереди': 'In queue',
-        'Не удалось сгенерировать картинку': 'Failed to generate the image',
-        'Не удалось сгенерировать': 'Failed to generate',
-        'Повторить': 'Retry',
-        'Генерируется новая версия': 'Generating a new version',
-        'Копировать промпт': 'Copy prompt',
-        'Предыдущая версия': 'Previous version',
-        'Следующая версия': 'Next version',
-        'Предыдущее фото': 'Previous photo',
-        'Следующее фото': 'Next photo',
-        'Перегенерировать (тот же промпт)': 'Regenerate (same prompt)',
-        'Изменить промпт': 'Edit prompt',
-        'Скачать в полном качестве': 'Download full quality',
-        'Открыть профиль': 'Open profile',
-        'Репосты': 'Reposts',
-        'Лайки': 'Likes',
-        'Ответить': 'Reply',
-        'Ретвиты': 'Retweets',
-        'Здесь пока нет ответов. Будьте первыми!': 'No replies here yet. Be the first!',
-        'Написать сообщение': 'Write a message',
-        'Нет доступных персонажей.': 'No characters available.',
-        'Нет новых сообщений.': 'No new messages.',
-        'Вы уверены, что хотите удалить весь чат?': 'Are you sure you want to delete the whole chat?',
-        'описание': 'description',
-        'Отправить своё фото': 'Send your photo',
-        'исполнитель — трек': 'artist — track',
-        'Поделиться треком': 'Share a track',
-        '"название" трек1, трек2': '"name" track1, track2',
-        'Собрать плейлист': 'Build a playlist',
-        'Сменить аватар группы': 'Change group avatar',
-        'участник': 'member',
-        'участника': 'members',
-        'участников': 'members',
-        'Вы отправили': 'You sent',
-        'Вам перевели': 'You received a transfer',
-        'добавил(а) эту фотографию в профиль': 'added this photo to the profile',
-        'отклонил(а) предложенную фотографию': 'declined the suggested photo',
-        'Вы предложили': 'You suggested',
-        'добавить эту фотографию в профиль': 'to add this photo to the profile',
-        'Посмотреть фото': 'View photo',
-        'Вы установили обои в чате с': 'You set the wallpaper in the chat with',
-        'Вы установили тему': 'You set the theme',
-        'в чате с': 'in the chat with',
-        'Удалить этот блок из памяти чата?': 'Delete this block from chat memory?',
-        'Ищу дубликаты...': 'Looking for duplicates...',
-        'Ничего не нашлось — всё уже хранится файлами.': 'Nothing found — everything is already stored as files.',
-        'Готово:': 'Done:',
-        'картинок перенесено в файлы, заменено': 'images moved into files, replaced',
-        'вхождений.': 'occurrences.',
-        'Не получилось:': 'Failed:',
-        '0 (Авто)': '0 (Auto)',
-        'без лимита': 'no limit',
-        'Новая персона': 'New persona',
-        'Название (необязательно)': 'Name (optional)',
-        'Новая папка': 'New folder',
-        'Название папки': 'Folder name',
-        'Как назвать эту папку?': 'What should this folder be called?',
-        'Новый профиль': 'New profile',
-        'Название профиля': 'Profile name',
-        'Новый промпт': 'New prompt',
-        'Новый стиль': 'New style',
-        'Название стиля': 'Style name',
-        'Удалить эту персону? Профиль (имя, ник, био) будет потерян.': 'Delete this persona? The profile (name, handle, bio) will be lost.',
-        'Выберите область для аватарки': 'Choose the crop area for the avatar',
-        'Выберите область для шапки': 'Choose the crop area for the banner',
-        'Выберите область': 'Choose the crop area',
-        'Квадрат': 'Square',
-        'Кружок': 'Circle',
-        'Двигайте рамку и тяните за углы': 'Drag the frame and pull the corners',
-        'Применить': 'Apply',
-        'Выключено': 'Off',
-        'Нет профиля': 'No profile',
-        'До': 'Up to',
-        'за раз': 'per batch',
-        'Без названия': 'Untitled',
-        '— нет профилей, создайте —': '— no profiles, create one —',
-        'Подключение взято из sillyimages:': 'Connection taken from sillyimages:',
-        'тип': 'type',
-        'модель': 'model',
-        'Менять их нужно там же, в настройках sillyimages.': 'Change them there, in sillyimages settings.',
-        'Расширение sillyimages не найдено или в нём не заполнены эндпоинт и ключ.': 'The sillyimages extension was not found, or its endpoint and key are not filled in.',
-        'Настройте его либо снимите галочку и заведите профиль здесь.': 'Configure it, or uncheck the box and set up a profile here.',
-        'OpenAI-совместимый': 'OpenAI-compatible',
-        '— нажмите обновить —': '— click refresh —',
-        'Заполните URL и ключ, затем нажмите кнопку обновления рядом.': 'Fill in the URL and key, then click the refresh button next to it.',
-        'Список моделей Naistera фиксированный.': 'The Naistera model list is fixed.',
-        'Нет активных персонажей и NPC.': 'No active characters or NPCs.',
-        '— не привязан —': '— not linked —',
-        'нет в этом чате': 'not in this chat',
-        'Всегда': 'Always',
-        'Когда в кадре': 'When in frame',
-        'кл. слов': 'keywords',
-        'Заменить изображение': 'Replace image',
-        'Имя (подписывается на картинке)': 'Name (captioned on the image)',
-        'Ключевые слова через запятую': 'Keywords, comma-separated',
-        'Подпись': 'Caption',
-        'Убрать в архив': 'Move to archive',
-        'Удалить референс': 'Delete reference',
-        'Все референсы в архиве. Верните нужный ниже или загрузите новый.': 'All references are archived. Bring one back below, or upload a new one.',
-        'Референсов пока нет. Загрузите фото персонажа, чтобы он выглядел одинаково на всех картинках.': 'No references yet. Upload a photo of the character so they look consistent across images.',
-        'Вернуть в работу': 'Restore',
-        'Удалить навсегда': 'Delete permanently',
-        'Проверяю...': 'Checking...',
-        'Тестовая генерация прошла успешно': 'Test generation succeeded',
-        '-- Главный API --': '-- Main API --',
-        'Юзернейм': 'Username',
-        'Аватарка и шапка профиля для соцсети.': 'Avatar and banner for the social profile.',
-        'Что изображено на аватарке (для НПС)': "What the avatar shows (for NPCs)",
-        'Генерация...': 'Generating...',
-        'Сохранить': 'Save',
-        'Откатить': 'Revert',
-        'Редактировать НПС': 'Edit NPC',
-        'Удалить NPC?': 'Delete NPC?',
-        'Вы точно хотите удалить': 'Are you sure you want to delete',
-        'Удалить папку?': 'Delete folder?',
-        'Все её NPC будут удалены.': 'All its NPCs will be deleted.',
-        'Удалить выбранных?': 'Delete selected?',
-        'Будет удалено NPC:': 'NPCs to be deleted:',
-        'Добавить в этот чат': 'Add to this chat',
-        'Вкл/Выкл папку': 'Enable/disable folder',
-        'В архив': 'To archive',
-        'Удалить папку': 'Delete folder',
-        'Выбрано:': 'Selected:',
-        'Нет других папок': 'No other folders',
-        'Включить NPC в ленте': 'Enable NPC in the feed',
-        'Действия': 'Actions',
-        'Папка пуста': 'Folder is empty',
-        'Редактировать': 'Edit',
-        'Переместить в…': 'Move to…',
-        'Копировать в…': 'Copy to…',
-        'Других папок пока нет': 'No other folders yet',
-        'Переместить в': 'Move to',
-        'Копировать в': 'Copy to',
-        'Поиск папки…': 'Search folder…',
-        'Ничего не найдено': 'Nothing found',
-        'Ответ': 'Reply',
-        'Пост': 'Post',
-        'Личка ·': 'DM ·',
-        'Вы': 'You',
-        'Пока пусто.': 'Nothing here yet.',
-        'Здесь будут картинки, созданные и приложенные в NOVA.': 'Images created and attached in NOVA will appear here.',
-        'Здесь будут все картинки этого чата.': 'All images from this chat will appear here.',
-        'Пока никто не отслеживается.': 'No one is being tracked yet.',
-        'Отметьте героев выше — их симпатия появится здесь.': 'Check characters above — their affinity will appear here.',
-        'Пока нет реакций.': 'No reactions yet.',
-        'Ещё': 'More',
-        'Пересчитать по контексту РП': 'Recalculate from RP context',
-        'Сбросить отношения': 'Reset relationship',
-        'Модель не вернула оценку': 'The model did not return a score',
-        'Сейчас:': 'Now:',
-        'Сбросить отношения с': 'Reset relationship with',
-        'Симпатия вернётся к 50%, история реакций сотрётся.': 'Affinity will reset to 50%, and reaction history will be cleared.',
-        '· сообщение #': '· message #',
-        ', блок': ', block',
-        'Пока нет сохранённого контекста.': 'No saved context yet.',
-        'Перегенерировать': 'Regenerate',
-        'Открыть NOVA (Social Feed)': 'Open NOVA (Social Feed)',
-        'Ожидание загрузки чата...': 'Waiting for the chat to load...',
-        '— нет персон, создайте —': '— no personas, create one —',
-        'Персона': 'Persona',
-        'Перейти к сообщению': 'Jump to message',
-        'Сохранить изменения': 'Save changes',
-        'Удалить из памяти': 'Remove from memory',
-        'из sillyimages': 'from sillyimages',
-        'Тема оформления': 'Theme',
-        'Тёмная': 'Dark',
-        'Светлая': 'Light',
-        'Отправить': 'Send',
-        'Готово': 'Done',
-        'Свернуть': 'Collapse',
-        'Развернуть': 'Expand',
-        'Удалить чат': 'Delete chat',
-        'Указания (необязательно): кого добавить, сколько, какие они...': 'Instructions (optional): who to add, how many, what they are like...',
-        'Нет активных персонажей в чате.': 'No active characters in this chat.',
-        'Открыть публичный профиль': 'Open public profile',
-        'Загрузить новый аватар': 'Upload a new avatar',
-        'Загрузить шапку профиля': 'Upload a profile banner',
-        'Здесь пока нет записей.': 'Nothing posted here yet.',
-        'В ответ на': 'In reply to',
-        // Стикеры
-        'Стикеры': 'Stickers',
-        'Стикерпак': 'Sticker pack',
-        'Стикер': 'Sticker',
-        'стикер': 'sticker',
-        'Стикеры включены': 'Stickers enabled',
-        'Новый стикерпак': 'New sticker pack',
-        'Название набора': 'Pack name',
-        'Например: Котики': 'For example: Cats',
-        'Добавить': 'Add',
-        'Удалить набор': 'Delete pack',
-        'Так набор видит персонаж': 'How the character sees this pack',
-        'Добавьте стикеры кнопкой «Добавить».': 'Add stickers with the "Add" button.',
-        'Убрать стикер': 'Remove sticker',
-        'В наборе максимум 12 стикеров — лишние не добавлены.': 'A pack holds at most 12 stickers — the extra ones were not added.',
-        'Не удалось прочитать файл:': 'Could not read the file:',
-        'Назовите набор.': 'Give the pack a name.',
-        'Добавьте хотя бы один стикер.': 'Add at least one sticker.',
-        'У каждого стикера должно быть имя.': 'Every sticker needs a name.',
-        'Имя повторяется:': 'Duplicate name:',
-        'Набор с таким названием уже есть.': 'A pack with this name already exists.',
-        'Сохраняю...': 'Saving...',
-        'Набор': 'Pack',
-        'Не удалось сохранить набор:': 'Could not save the pack:',
-        'Уже отправленные стикеры останутся в переписках.': 'Stickers already sent will stay in the chats.',
-        'Выйти без сохранения? Изменения в наборе пропадут.': 'Leave without saving? Changes to the pack will be lost.',
-        'Выйти': 'Leave',
-        'Уходят на ваш image-эндпоинт.': 'Sent to your image endpoint.',
-        'скачать можно только сохранённую картинку': 'only a saved image can be downloaded',
-        'Ключ сохранён': 'Key saved',
-        'Нужен https:// (http — только для своей сети).': 'https:// is required (http only for your own network).',
-        'Сбросить': 'Reset',
-        'Этот набор': 'This pack',
-        'Изменить стикер': 'Edit sticker',
-        'Переносит старые аватарки из настроек в файлы.': 'Moves old avatars from settings into files.',
-        'Удаляет неиспользуемые картинки, превью убирает в NOVA_thumbs.': 'Deletes unused images, moves thumbnails to NOVA_thumbs.',
-        'До 12 картинок. По имени стикер отправляет персонаж.': 'Up to 12 images. The character sends a sticker by its name.',
-        'Модель видит коллаж только через профиль подключения.': 'The model sees the collage only via a connection profile.',
-        'Удалить картинок:': 'Images to delete:',
-        'Перенести превью:': 'Thumbnails to move:',
-        'Используемые не тронутся.': 'Images in use stay.',
-        'превью перенесено:': 'thumbnails moved:',
-        'Стикеры выключены.': 'Stickers are off.',
-        'Убрать фон': 'Remove background',
-        'Порог': 'Threshold',
-        'И внутри контура': 'Inside outlines too',
-        'Убрать лишние картинки': 'Remove unused images',
-        'Проверяю папку...': 'Checking the folder...',
-        'Лишних картинок нет.': 'No unused images.',
-        'Убираю...': 'Cleaning up...',
-        'Убрать': 'Clean up',
-        'Не удалось прочитать папку': 'Could not read the folder',
-        'Обрезать': 'Crop',
-        'Обрежьте стикер': 'Crop the sticker',
-        'Пока нет ни одного набора.': 'No sticker packs yet.',
-        'Создать стикерпак': 'Create a sticker pack',
-        'Один переключатель на все чаты': 'One switch for all chats',
-        'Изменить набор': 'Edit pack',
-    };
 
     /** Перевод одной строки — для JS-строк, собираемых динамически. RU остаётся RU, если словарь молчит. */
     function t(ru) {
-        if (getUiLanguage() !== 'en') return ru;
-        return NOVA_UI_DICT[normalizeWs(ru)] || ru;
+        return translateUi(ru, getUiLanguage());
     }
 
     /**
@@ -9526,7 +6524,7 @@ sketch or construction lines.`,
             node.nodeValue = lang === 'en' ? (NOVA_UI_DICT[original] || original) : original;
         }
 
-        ['title', 'placeholder'].forEach(attr => {
+        ['title', 'placeholder', 'aria-label'].forEach(attr => {
             root.querySelectorAll(`[${attr}]`).forEach(el => {
                 const cacheKey = 'novaUi_' + attr;
                 const $el = $(el);
@@ -9535,6 +6533,12 @@ sketch or construction lines.`,
                 el.setAttribute(attr, lang === 'en' ? (NOVA_UI_DICT[original] || original) : original);
             });
         });
+
+        // Заголовок в шапке ставится из подписи вкладки уже переведённым — обходом выше его
+        // назад не вернуть. Берём заново из подписи активной вкладки на новом языке.
+        syncHeaderTitle();
+        // Значения в списке настроек — копии текста выбранных пунктов
+        updateSettingsSummaries();
     }
 
     async function openNovaPanel() {
@@ -9561,7 +6565,13 @@ sketch or construction lines.`,
         loadSettings();
         loadFolders();
         loadFeed();
-        
+
+        const bridge = getChatBridgeSettings();
+        $('#nova-bridge-in').prop('checked', !!bridge.in);
+        $('#nova-bridge-out').prop('checked', !!bridge.out);
+        const bridgeDepth = $('#nova-bridge-depth').val(bridge.depth ?? DEFAULT_SMS_DEPTH).val();
+        $('#nova-bridge-depth-val').text(bridgeDepth);
+        $('#nova-bridge-depth-row').toggle(!!bridge.in);
         $('#nova-settings-summary-size').val(novaSummarySize);
         renderImageSettings();
         updateRelationshipBadge();
@@ -9614,12 +6624,15 @@ sketch or construction lines.`,
         });
         
         // Tab switching
-        $('.nova-nav-btn').on('click', function() {
-            const target = $(this).data('target');
-            if (!target) return;
-            
-            $('.nova-nav-btn').removeClass('active');
-            $(this).addClass('active');
+        const openTab = (target) => {
+            $('.nova-nav-btn').removeClass('active').removeAttr('aria-current');
+            $(`.nova-nav-btn[data-target="${target}"]`).addClass('active').attr('aria-current', 'page');
+            // «Память» и «Настройки» живут в меню шапки, своей вкладки внизу у них нет
+            $('#nova-header-menu').toggleClass('active', target in NOVA_MENU_TABS);
+
+            // Кнопки выбора постов видны только на ленте — см. data-nova-tab в стилях
+            $('#nova-panel-container').attr('data-nova-tab', target);
+            openSettingsPage('');
 
             $('.nova-tab-view').removeClass('active');
 
@@ -9629,6 +6642,7 @@ sketch or construction lines.`,
 
             if (target === 'settings') {
                 if ($('#nova-proxy-list option').length <= 1) refreshConnectionProfiles();
+                updateSettingsSummaries();
                 // Состав персонажей меняется вместе с чатом — список разрешений
                 // и привязки референсов пересобираем при каждом заходе в настройки
                 renderPhotoPermissions();
@@ -9651,10 +6665,37 @@ sketch or construction lines.`,
                 renderGalleryTab();
             }
             if (target === 'relationships') {
+                relationshipPickerOpen = false;
                 renderRelationshipsTab();
             }
+        };
+        $('.nova-nav-btn').on('click', function() { openTab($(this).data('target')); });
+
+        $('#nova-header-menu').on('click', function() {
+            const onFeed = $('#nova-view-feed').hasClass('active');
+            showItemActionMenu([
+                ...(onFeed ? [{ icon: 'fa-arrows-rotate', label: t('Обновить ленту'), onClick: () => generateFeed() }] : []),
+                { icon: 'fa-book-journal-whills', label: t('Память'), onClick: () => openTab('history') },
+                { icon: 'fa-gear', label: t('Настройки'), onClick: () => openTab('settings') },
+                ...(onFeed ? [{ icon: 'fa-trash', label: t('Удалить посты'), danger: true, onClick: () => $('#nova-delete-options-modal').css('display', 'flex').hide().fadeIn(200) }] : []),
+            ], this);
         });
         
+        $('#nova-bridge-depth').on('input', function() { $('#nova-bridge-depth-val').text($(this).val()); });
+        $('#nova-bridge-in, #nova-bridge-out, #nova-bridge-depth').on('change', () => {
+            const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+            extensionSettings.NOVA ??= {};
+            extensionSettings.NOVA.chat_bridge = {
+                in: $('#nova-bridge-in').is(':checked'),
+                out: $('#nova-bridge-out').is(':checked'),
+                depth: Number($('#nova-bridge-depth').val()),
+            };
+            $('#nova-bridge-depth-row').toggle($('#nova-bridge-in').is(':checked'));
+            saveSettingsDebounced();
+            chatBridge.applySettings();
+            chatBridge.scheduleSync(false);
+        });
+
         $(document).off('click', '#nova-settings-manual-sync-btn').on('click', '#nova-settings-manual-sync-btn', async function() {
             const $btn = $(this);
             if ($btn.prop('disabled')) return;
@@ -9688,13 +6729,9 @@ sketch or construction lines.`,
         $('#nova-settings-summary-size').on('change', function() {
             novaSummarySize = $(this).val();
             saveFolders();
-            const label = $(this).find('option:selected').text();
-            toastr.success(t("Размер пересказа:") + " " + label);
         });
 
-        // Сохраняем сразу, не дожидаясь «Сохранить настройки»: промпты читают язык
-        // из настроек на каждый запрос, и забытое сохранение молча оставило бы
-        // следующую генерацию на старом языке
+        // Кроме самой настройки — перевести стандартных NPC и открытую папку
         $('#nova-rp-language').on('change', function() {
             const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
             if (!extensionSettings.NOVA) extensionSettings.NOVA = {};
@@ -9705,7 +6742,6 @@ sketch or construction lines.`,
             if (currentOpenFolderId === 'default' && $('#nova-view-folder-overlay').hasClass('active')) {
                 openFolderOverlay(defaultFolder);
             }
-            toastr.success(t("Язык ролевой:") + " " + $(this).find('option:selected').text());
         });
 
         // Тот же принцип: сохраняем сразу, и applyUiLanguageToStaticPanel() тут же
@@ -9717,7 +6753,6 @@ sketch or construction lines.`,
             saveSettingsDebounced();
             applyUiLanguageToStaticPanel();
             $('#nova-options-button').attr('title', t('Открыть NOVA (Social Feed)'));
-            toastr.success(t('Язык интерфейса') + ': ' + $(this).find('option:selected').text());
         });
 
         $('#nova-theme').on('change', function() {
@@ -9808,7 +6843,16 @@ sketch or construction lines.`,
             });
         });
 
-        $('#nova-thinking-budget').on('change', updateThinkingBadge);
+        $('#nova-view-settings').on('click', '[data-settings-page]', function() { openSettingsPage($(this).attr('data-settings-page')); });
+        $('#nova-header-back').on('click', () => openSettingsPage(''));
+        wireSelectMenus($('#nova-backdrop'));
+        wireChoices($('#nova-backdrop'));
+        $('#nova-settings-images-btn').on('click', () => $('#nova-gallery-image-settings-btn').trigger('click'));
+        // Всё сохраняется сразу — отдельной кнопки нет, забыть нажать её нельзя
+        $('#nova-view-settings').on('change', 'input, select, textarea', () => {
+            saveNovaSettings();
+            updateSettingsSummaries();
+        });
 
         $('#nova-compact-storage-btn').on('click', async function() {
             const $btn = $(this);
@@ -9843,71 +6887,28 @@ sketch or construction lines.`,
                     return;
                 }
                 $result.text('');
-                const parts = [];
-                if (scan.unused.length) parts.push(`${t('Удалить картинок:')} ${scan.unused.length}`);
-                if (scan.thumbsToMove.length) parts.push(`${t('Перенести превью:')} ${scan.thumbsToMove.length}`);
-                novaConfirm(`${parts.join('<br>')}<br>${t('Используемые не тронутся.')}`, async () => {
-                    $btn.prop('disabled', true);
-                    $result.text(t('Убираю...'));
-                    try {
-                        const { deleted, moved } = await cleanNovaImageFolders(scan);
-                        $result.text(`${t('Удалено:')} ${deleted}, ${t('превью перенесено:')} ${moved}.`);
-                        if ($('#nova-view-feed').hasClass('active')) renderFeed();
-                    } catch (e) {
-                        console.error('[NOVA] Уборка картинок не удалась', e);
-                        $result.text(t('Не получилось:') + ' ' + String(e.message || e));
-                    } finally {
-                        $btn.prop('disabled', false);
-                    }
-                }, t('Убрать'), 'var(--nova-accent)');
+                const items = groupUnusedImages(scan.unused);
+                // Перенос превью ничего не удаляет — спрашивать не о чем
+                const chosen = items.length
+                    ? await pickImagesToDelete({ host: $('#nova-backdrop')[0], items, t, onView: src => openImageViewer({ image: src }) })
+                    : [];
+                if (!chosen) return;
+                $result.text(t('Убираю...'));
+                const { deleted, moved } = await cleanNovaImageFolders({ unused: chosen, thumbsToMove: scan.thumbsToMove });
+                const removed = items.filter(i => chosen.includes(i.src)).length;
+                $result.text([
+                    removed && deleted ? `${t('Удалено:')} ${removed}` : '',
+                    moved ? `${t('превью перенесено:')} ${moved}` : '',
+                ].filter(Boolean).join(', ') || t('Не получилось удалить.'));
+                if ($('#nova-view-feed').hasClass('active')) renderFeed();
             } catch (e) {
-                console.error('[NOVA] Проверка папки картинок не удалась', e);
+                console.error('[NOVA] Уборка картинок не удалась', e);
                 $result.text(t('Не получилось:') + ' ' + String(e.message || e));
             } finally {
                 $btn.prop('disabled', false);
             }
         });
 
-        $('#nova-save-settings-btn').on('click', () => {
-            const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
-            if (!extensionSettings.NOVA) extensionSettings.NOVA = {};
-            
-            const selectedProfileName = $('#nova-proxy-list').val();
-            extensionSettings.NOVA.connection_profile = selectedProfileName;
-            // Запоминаем id — имя профиля пользователь может поменять в Connection Manager
-            extensionSettings.NOVA.connection_profile_id = $('#nova-proxy-list option:selected').data('profile-id') || '';
-            extensionSettings.NOVA.context_size = $('#nova-context-size').val();
-            extensionSettings.NOVA.max_tokens = $('#nova-max-tokens').val();
-            extensionSettings.NOVA.feed_history_size = $('#nova-feed-history-size').val();
-            extensionSettings.NOVA.dm_history_size = $('#nova-dm-history-size').val();
-            extensionSettings.NOVA.thinking_budget = $('#nova-thinking-budget').val();
-            extensionSettings.NOVA.thinking_hint = $('#nova-thinking-hint').val();
-            extensionSettings.NOVA.thinking_hint_enabled = $('#nova-thinking-hint-enabled').is(':checked');
-            extensionSettings.NOVA.start_reply_with = $('#nova-start-reply-with').val();
-            extensionSettings.NOVA.reasoning_prefix = $('#nova-reasoning-prefix').val();
-            extensionSettings.NOVA.reasoning_suffix = $('#nova-reasoning-suffix').val();
-            extensionSettings.NOVA.reasoning_auto_parse = $('#nova-reasoning-auto-parse').is(':checked');
-            extensionSettings.NOVA.thinking_prompt = $('#nova-thinking-prompt').val();
-            extensionSettings.NOVA.thinking_prompt_enabled = $('#nova-thinking-prompt-enabled').is(':checked');
-            extensionSettings.NOVA.include_char_card = $('#nova-include-char-card').is(':checked');
-            extensionSettings.NOVA.include_persona = $('#nova-include-user-persona').is(':checked');
-            extensionSettings.NOVA.include_lorebooks = $('#nova-include-world-info').is(':checked');
-            extensionSettings.NOVA.include_author_note = $('#nova-include-author-note').is(':checked');
-            extensionSettings.NOVA.rp_language = $('#nova-rp-language').val() || 'ru';
-            extensionSettings.NOVA.ui_language = $('#nova-ui-language').val() || 'ru';
-            extensionSettings.NOVA.theme = $('#nova-theme').val() === 'light' ? 'light' : 'dark';
-
-            saveSettingsDebounced();
-            toastr.success(t("Настройки NOVA сохранены"));
-        });
-        
-        $('#nova-refresh-feed-btn').on('click', () => {
-            generateFeed();
-        });
-
-        $('#nova-feed-delete-btn').on('click', () => {
-            $('#nova-delete-options-modal').css('display', 'flex').hide().fadeIn(200);
-        });
 
         $('#nova-delete-cancel').on('click', () => {
             $('#nova-delete-options-modal').fadeOut(200);
@@ -9935,6 +6936,25 @@ sketch or construction lines.`,
             feedSelectMode = true;
             selectedFeedPosts.clear();
             renderFeed();
+        });
+
+        $('#nova-delete-all').on('click', () => {
+            $('#nova-delete-options-modal').fadeOut(200);
+            if (feedPosts.length === 0 && dmThreads.length === 0) return;
+            novaConfirm(`${t('Удалить все посты и все сообщения?')} ${t('Это действие необратимо.')}`, () => {
+                const removedPosts = feedPosts.slice();
+                const removedThreads = dmThreads.slice();
+                removedPosts.forEach(revertRelationshipsDeep);
+                removedThreads.forEach(th => (th?.messages || []).forEach(revertRelationshipsDeep));
+                feedPosts = [];
+                dmThreads = [];
+                saveFeed();
+                releaseNovaImages(removedPosts);
+                releaseNovaImages(removedThreads);
+                renderFeed();
+                renderDMs();
+                toastr.success(t('Посты и сообщения удалены.'));
+            });
         });
 
         $('#nova-feed-cancel-select-btn').on('click', () => {
@@ -9965,73 +6985,38 @@ sketch or construction lines.`,
             });
         });
 
-        $('#nova-create-post-btn').on('click', () => {
-            const stContext = SillyTavern.getContext();
-            const activeProfiles = getActiveProfiles();
-            const userProfile = activeProfiles.find(ap => ap.isUser) || { name: stContext.name1 || t('Вы'), color: '#1da1f2' };
-            const $avatar = $('#nova-create-post-avatar');
-            if (userProfile.avatar) {
-                $avatar.replaceWith(`<img id="nova-create-post-avatar" src="${escapeHtml(userProfile.avatar)}" class="nova-profile-avatar" style="width: 48px; height: 48px; min-width: 48px; border-radius: 50%; object-fit: cover;">`);
-            } else {
-                $avatar.replaceWith(`<div id="nova-create-post-avatar" class="nova-profile-avatar" style="width: 48px; height: 48px; min-width: 48px; background-color: ${safeColor(userProfile.color, '#1da1f2')}; color: white; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: bold; border-radius: 50%;">${escapeHtml((userProfile.name || '?').charAt(0).toUpperCase())}</div>`);
-            }
-            $('#nova-create-post-input').val('');
-            $('#nova-create-post-submit').prop('disabled', true);
-            $('#nova-view-create-post').addClass('active');
-            setTimeout(() => $('#nova-create-post-input').focus(), 100);
-        });
-
-        $('#nova-create-post-cancel').on('click', () => {
-            $('#nova-view-create-post').removeClass('active');
-            clearPendingImage('post');
-        });
-
-        // Пост можно опубликовать и без текста, если приложена картинка
-        function syncCreatePostSubmit() {
-            const hasText = $('#nova-create-post-input').val().trim().length > 0;
-            $('#nova-create-post-submit').prop('disabled', !hasText && !pendingImages.post);
-        }
-
-        $('#nova-create-post-input').on('input', syncCreatePostSubmit);
-
-        $('#nova-create-post-attach').on('click', () => $('#nova-create-post-image-input').trigger('click'));
-        $('#nova-create-post-image-input').on('change', async function() {
-            await attachPendingImage('post', this.files?.[0], '#nova-create-post-image-preview');
-            this.value = '';
-            syncCreatePostSubmit();
-        });
-        $('#nova-create-post-image-preview').on('click', '.nova-image-remove', () => {
-            clearPendingImage('post');
-            syncCreatePostSubmit();
-        });
-
-        $('#nova-create-post-submit').on('click', async () => {
-            const text = $('#nova-create-post-input').val().trim();
-            const image = pendingImages.post;
-            if (!text && !image) return;
-
-            const $btn = $('#nova-create-post-submit').prop('disabled', true);
-            let imagePath = '';
-            let imageThumb = '';
-            if (image) {
-                try {
-                    const uploaded = await uploadNovaImageWithThumbnail(image);
-                    imagePath = uploaded.image;
-                    imageThumb = uploaded.thumbnail;
-                } catch (e) {
-                    console.error('[NOVA] Не удалось загрузить изображение', e);
-                    toastr.error(t('Не удалось загрузить изображение:') + ' ' + (e.message || ''));
-                    $btn.prop('disabled', false);
-                    return;
+        postComposer = createComposer({
+            $, t, toastr,
+            getUserProfile: () => getActiveProfiles().find(ap => ap.isUser)
+                || { name: SillyTavern.getContext().name1 || t('Вы'), color: '#1da1f2' },
+            readImage: file => compressImageFile(file),
+            storeImage: dataUrl => uploadNovaImageWithThumbnail(dataUrl),
+            releaseImage: photo => releaseNovaImages(photo),
+            openViewer: photo => openImageViewer(photo),
+            confirm: (text, onOk) => novaConfirm(text, onOk, t('Очистить')),
+            loadDraft: () => SillyTavern.getContext().extensionSettings.NOVA?.postDraft || null,
+            saveDraft: draft => {
+                const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+                extensionSettings.NOVA ??= {};
+                if (!draft && !extensionSettings.NOVA.postDraft) return;
+                if (draft) extensionSettings.NOVA.postDraft = draft; else delete extensionSettings.NOVA.postDraft;
+                saveSettingsDebounced();
+            },
+            canDraw: () => !!getActiveImageProfile(),
+            drawImage: prompt => drawShot(prompt),
+            onSubmit: async ({ text, photo: draftPhoto, music, poll }) => {
+                // Пока лента обновляется, второй запрос не уйдёт — пост бы потерялся
+                if ($('#nova-feed-loader').length) {
+                    toastr.info(t('Лента ещё обновляется, подождите.'));
+                    return false;
                 }
-            }
-
-            $('#nova-view-create-post').removeClass('active');
-            clearPendingImage('post');
-            $btn.prop('disabled', false);
-
-            generateFeed(text, { imagePath, imageThumb, imageDataUrl: image });
+                const photo = pickPostPhoto(draftPhoto);
+                const imageDataUrl = photo ? await readPostPhoto(photo.image) : '';
+                generateFeed(text, { photo, imageDataUrl, music, poll });
+                return true;
+            },
         });
+        $('#nova-create-post-btn').on('click', () => postComposer.open());
 
         $('#nova-context-size').on('input', function() {
             $('#nova-context-size-val').text($(this).val());
@@ -10064,38 +7049,6 @@ sketch or construction lines.`,
             if ($overlay.attr('id') === 'nova-view-single-dm') clearDMThemeVars();
         });
 
-        // Раскрытие/выбор в выпадающем списке персон
-        wireCustomSelects($('#nova-view-chars'));
-
-        $(document).on('click', '#nova-create-persona-btn', async () => {
-            const name = await novaPrompt(t('Новая персона'), t('Название (необязательно)'));
-            if (name === null) return;
-            const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
-            if (!extensionSettings.NOVA) extensionSettings.NOVA = {};
-            const store = extensionSettings.NOVA;
-            if (!Array.isArray(store.personas)) store.personas = [];
-            if (!store.charProfiles) store.charProfiles = {};
-            const id = `persona_${Date.now()}`;
-            // Не привязана ни к какой персоне Таверны — самостоятельная, для ручного
-            // переключения. Привязывается автоматически, если вдруг совпадёт по аватарке
-            store.personas.push({ id, avatarId: null });
-            if (name && name.trim()) store.charProfiles[id] = { name: name.trim() };
-            store.activePersonaId = id;
-            saveSettingsDebounced();
-            renderCharsTab();
-            toastr.success(t('Персона создана'));
-        });
-
-        $(document).off('click.novaPersonaList').on('click.novaPersonaList', '#nova-persona-list .nova-select-option', function() {
-            const id = String($(this).data('value') || '');
-            const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
-            if (!id || id === extensionSettings.NOVA?.activePersonaId) return;
-            if (!extensionSettings.NOVA) extensionSettings.NOVA = {};
-            extensionSettings.NOVA.activePersonaId = id;
-            saveSettingsDebounced();
-            renderCharsTab();
-        });
-
         $(document).on('click', '#nova-persona-delete-btn', () => {
             const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
             const store = extensionSettings.NOVA || {};
@@ -10110,7 +7063,7 @@ sketch or construction lines.`,
             });
         });
 
-        $(document).on('click', '#nova-create-folder-btn', async () => {
+        const createNpcFolder = async () => {
             const folderName = await Popup.show.input(t('Новая папка'), t('Название папки'));
             if (folderName) {
                 const stContext = SillyTavern.getContext();
@@ -10127,9 +7080,9 @@ sketch or construction lines.`,
                 renderProfilesTab();
                 toastr.success(`${t('Папка')} "${folderName}" ${t('создана')}`);
             }
-        });
+        };
 
-        $(document).on('click', '#nova-generate-npc-btn', async () => {
+        const askAndGenerateNpcs = async () => {
             // Пустая строка — обычная генерация по контексту, как раньше. Отмена
             // (null) — не генерируем вовсе, иначе кнопка «Отмена» тратила бы запрос
             const note = await novaPrompt(
@@ -10140,12 +7093,14 @@ sketch or construction lines.`,
             );
             if (note === null) return;
             generateNPCFolder(note);
-        });
-        
-        // Manual NPC Creation
-        $('#nova-create-manual-npc-btn').on('click', () => {
-            openNpcEditor(null, currentOpenFolderId || 'default');
-        });
+        };
+
+        $('#nova-persona-switch').on('click', e => openPersonaMenu(e.currentTarget));
+        $('#nova-npc-add-btn').on('click', e => showItemActionMenu([
+            { label: t('Сгенерировать папку'), icon: 'fa-wand-magic-sparkles', onClick: askAndGenerateNpcs },
+            { label: t('Создать NPC'), icon: 'fa-user-plus', onClick: () => openNpcEditor(null, 'default') },
+            { label: t('Создать папку'), icon: 'fa-folder-plus', onClick: createNpcFolder },
+        ], e.currentTarget));
 
         $('#nova-create-npc-back-btn').on('click', () => {
             $('#nova-view-create-npc').removeClass('active');
@@ -10227,17 +7182,23 @@ sketch or construction lines.`,
 
         // Настройки генерации изображений — теперь отдельный экран, открывается
         // из галереи, а не свёрнутая секция среди общих настроек
-        $('#nova-gallery-image-settings-btn').on('click', () => {
+        // Страницу генератора открывают прямо из настроек — тогда и «назад» ведёт туда же
+        const openImageSettings = (page) => {
             renderImageSettings();
+            openImagePage(page);
             $('#nova-view-image-settings').addClass('active');
-            // Только теперь экран виден и высоту растущих полей можно измерить:
-            // renderImageSettings подставляет в них текст, пока всё ещё скрыто
-            // (scrollHeight = 0), и сама подогнать высоту не может
-            $('#nova-view-image-settings textarea.nova-autogrow').each(function() { autoGrowTextarea(this); });
-        });
+            // Расширения могли включить или обновить, пока Таверна открыта
+            detectImageExtensions().then(() => { renderImageSource(); updateImageSummaries(); });
+        };
+        $('#nova-gallery-image-settings-btn').on('click', () => openImageSettings(''));
+        $('#nova-settings-generator-btn').on('click', () => openImageSettings('conn'));
         $('#nova-image-settings-back-btn').on('click', () => {
+            const page = $('#nova-view-image-settings').attr('data-page');
+            if (page && page !== 'conn') return openImagePage('');
             $('#nova-view-image-settings').removeClass('active');
+            updateSettingsSummaries();
         });
+        $('#nova-view-image-settings').on('click', '[data-image-page]', function() { openImagePage($(this).attr('data-image-page')); });
 
         $('#nova-folder-back-btn').on('click', () => {
             closeNpcActionsMenu();
@@ -10246,7 +7207,7 @@ sketch or construction lines.`,
             selectedNpcIds.clear();
             currentOpenFolderId = null;
             $('#nova-folder-bulk-bar').hide();
-            $('#nova-folder-select-mode-btn').css('background', 'var(--nova-surface-hover)');
+            $('#nova-folder-select-mode-btn').removeClass('active');
         });
         
         $('#nova-public-profile-back-btn').off('click').on('click', () => {
@@ -10327,23 +7288,192 @@ sketch or construction lines.`,
         });
     }
 
-    // Текущий уровень рассуждений — в шапке свёрнутой секции, чтобы не разворачивать ради проверки
-    function updateThinkingBadge() {
-        $('#nova-thinking-badge').text($('#nova-thinking-budget option:selected').text() || '');
+    function saveNovaSettings() {
+        const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+        if (!extensionSettings.NOVA) extensionSettings.NOVA = {};
+        
+        const selectedProfileName = $('#nova-proxy-list').val();
+        extensionSettings.NOVA.connection_profile = selectedProfileName;
+        // Запоминаем id — имя профиля пользователь может поменять в Connection Manager
+        extensionSettings.NOVA.connection_profile_id = $('#nova-proxy-list option:selected').data('profile-id') || '';
+        extensionSettings.NOVA.context_size = $('#nova-context-size').val();
+        extensionSettings.NOVA.max_tokens = $('#nova-max-tokens').val();
+        extensionSettings.NOVA.feed_history_size = $('#nova-feed-history-size').val();
+        extensionSettings.NOVA.dm_history_size = $('#nova-dm-history-size').val();
+        extensionSettings.NOVA.thinking_budget = $('#nova-thinking-budget').val();
+        extensionSettings.NOVA.include_char_card = $('#nova-include-char-card').is(':checked');
+        extensionSettings.NOVA.include_persona = $('#nova-include-user-persona').is(':checked');
+        extensionSettings.NOVA.include_lorebooks = $('#nova-include-world-info').is(':checked');
+        extensionSettings.NOVA.include_author_note = $('#nova-include-author-note').is(':checked');
+        extensionSettings.NOVA.rp_language = $('#nova-rp-language').val() || 'ru';
+        extensionSettings.NOVA.ui_language = $('#nova-ui-language').val() || 'ru';
+        extensionSettings.NOVA.theme = $('#nova-theme').val() === 'light' ? 'light' : 'dark';
+
+        saveSettingsDebounced();
+    }
+
+    /** Заголовок шапки: открытая страница настроек, иначе — активная вкладка. */
+    function syncHeaderTitle() {
+        const page = $('#nova-view-settings').attr('data-page');
+        const title = page
+            ? $(`.nova-row[data-settings-page="${page}"] .nova-row-title`).text()
+            : (t(NOVA_MENU_TABS[$('#nova-panel-container').attr('data-nova-tab')] || '') || $('.nova-nav-btn.active').attr('aria-label'));
+        if (title) $('#nova-header-title').text(title);
+        $('#nova-header-back').css('display', page ? 'grid' : 'none');
+    }
+
+    /** Страница внутри «Настроек»; пустое имя — общий список. */
+    function openSettingsPage(page) {
+        $('#nova-view-settings').attr('data-page', page);
+        $('#nova-panel-container > .nova-content').scrollTop(0);
+        updateSettingsSummaries();
+        syncHeaderTitle();
+    }
+
+    /**
+     * Варианты выбора: выпадающим списком, переключателем или кнопками. Значение
+     * по-прежнему держит скрытый <select>, поэтому загрузка и сохранение не меняются.
+     */
+    function renderChoices() {
+        $('.nova-choice').each(function() {
+            const select = document.getElementById(this.dataset.choice);
+            if (this.classList.contains('dropdown')) {
+                this.innerHTML = buildCustomSelect(`${select.id}-dropdown`, [...select.options].map((o, i) => ({ value: String(i), label: escapeHtml(o.text) })), String(select.selectedIndex));
+                return;
+            }
+            this.innerHTML = [...select.options].map((o, i) => `
+                <button type="button" role="radio" aria-checked="${o.selected}" data-index="${i}">${escapeHtml(o.text)}</button>`).join('');
+        });
+    }
+
+    function wireChoices($root) {
+        wireCustomSelects($('#nova-view-settings'));
+        $root.on('click', '.nova-choice.dropdown .nova-select-option', function() {
+            const select = document.getElementById(this.closest('.nova-choice').dataset.choice);
+            const index = Number(this.dataset.value);
+            if (select.selectedIndex === index) return;
+            select.selectedIndex = index;
+            $(select).trigger('change');
+        });
+        $root.on('click', '.nova-choice:not(.dropdown) button', function() {
+            const select = document.getElementById(this.parentElement.dataset.choice);
+            const index = Number(this.dataset.index);
+            if (select.selectedIndex === index) return;
+            select.selectedIndex = index;
+            $(select).trigger('change');
+            renderChoices();
+            $root.find(`[data-choice="${select.id}"] [data-index="${index}"]`).trigger('focus');
+        });
+    }
+
+    /** Предупреждение под уровнем рассуждений: не всякая модель его слушает. */
+    function describeThinkingCaveat() {
+        const ctx = SillyTavern.getContext();
+        const profile = (ctx.extensionSettings?.connectionManager?.profiles || []).find(p => p.name === $('#nova-proxy-list').val());
+        const source = profile ? ctx.CONNECT_API_MAP?.[profile.api]?.source : ctx.chatCompletionSettings?.chat_completion_source;
+        const caveat = reasoningCaveat($('#nova-thinking-budget').val(), source, profile?.model || getSourceModel(ctx, source));
+        if (caveat === 'ignored') return t('Таверна не передаёт этой модели уровень, решает сам сервис.');
+        if (caveat === 'always') return t('Эта модель думает всегда — уйдёт минимальный уровень.');
+        return '';
+    }
+
+    /** Текущие значения под строками списка настроек — чтобы не открывать страницу ради проверки. */
+    function updateSettingsSummaries() {
+        renderChoices();
+        const picked = id => $(`#${id} option:selected`).text();
+        const amount = id => { const v = String($(`#${id}`).val()); return v === '0' ? '∞' : v; };
+        $('#nova-sum-model').text(`${picked('nova-proxy-list')} · ${t('рассуждения')}: ${picked('nova-thinking-budget').toLowerCase()}`);
+        $('#nova-sum-context').text(`${t('Ролевая')} ${amount('nova-context-size')} · ${t('лента')} ${amount('nova-feed-history-size')} · ${t('личка')} ${amount('nova-dm-history-size')}`);
+        $('#nova-thinking-note').text(describeThinkingCaveat());
+        $('#nova-sum-look').text(`${picked('nova-ui-language')} · ${picked('nova-theme')}`);
+        const image = getImageSettings();
+        const profile = getActiveImageProfile();
+        $('#nova-sum-generator').text(profile ? [profile.name, profile.model].filter(Boolean).join(' · ') : t('Не подключён'));
+        $('#nova-sum-images').text(image.enabled ? `${t('До')} ${image.max_per_batch} ${t('за раз')}` : t('Выключено'));
     }
 
     // ─── UI генерации изображений ─────────────────────────────────────────────
 
-    function updateImageBadge() {
-        const cfg = getImageSettings();
-        const profile = getActiveImageProfile();
-        let text = t('Выключено');
-        if (cfg.enabled && !profile) text = t('Нет профиля');
-        else if (cfg.enabled) text = `${t('До')} ${cfg.max_per_batch} ${t('за раз')}`;
-        $('#nova-image-badge').text(text);
+    /** Страница внутри «Фото и референсов»; пустое имя — общий список. */
+    function openImagePage(page) {
+        const $view = $('#nova-view-image-settings').attr('data-page', page);
+        const title = page === 'conn' ? t('Генератор картинок') : page ? $view.find(`[data-image-page="${page}"] .nova-row-title`).text() : t('Фото и референсы');
+        $('#nova-image-settings-title').text(title);
+        $view.find('> .nova-content').scrollTop(0);
+        updateImageSummaries();
+        // Высоту растущих полей можно измерить только на видимой странице
+        $view.find(`.nova-img-page[data-page="${page}"] textarea.nova-autogrow`).each(function() { autoGrowTextarea(this); });
     }
 
-    /** Перерисовывает выпадающие списки профилей и пресетов и подставляет их поля в редакторы. */
+    /** Текущие значения под строками общего списка. */
+    function updateImageSummaries() {
+        const cfg = getImageSettings();
+        const people = getActiveProfiles().filter(p => !p.isUser);
+        const allowed = people.filter(p => canAttachPhoto(p.handle)).length;
+        $('#nova-img-sum-who').text(allowed === people.length ? t('Всем') : allowed ? `${allowed} ${t('из')} ${people.length}` : t('Никому'));
+        const source = getImageSource(currentImageSource());
+        const foreignStyle = source && cfg.source_style !== false ? readSourceStyle(source.id, getAllExtensionSettings()) : null;
+        const foreignRefs = getSourceReferences().length;
+        $('#nova-img-sum-style').text(foreignStyle?.text ? `${foreignStyle.name || t('Свой')} · ${source.title}` : getActiveImageStyle()?.name || '');
+        $('#nova-image-style-external').text(foreignStyle?.text ? `${t('Сейчас действует стиль из')} ${source.title}${foreignStyle.name ? `: ${foreignStyle.name}` : ''}.` : '');
+        $('#nova-image-refs-external').text(foreignRefs ? `${t('И ещё из')} ${source.title}: ${foreignRefs}` : '');
+        $('#nova-img-sum-preset').text(getActiveImagePreset()?.name || '');
+        const refs = getReferences().filter(r => !r.archived).length;
+        $('#nova-img-sum-refs').text(cfg.references_enabled === false ? t('Выключено') : refs ? `${t('Фото:')} ${refs}` : t('Пока не добавлены'));
+    }
+
+    /** Меню «Сменить»: готовые варианты и создание нового. */
+    function openImageVariantMenu(anchor, list, activeId, createLabel, onPick, onCreate) {
+        showItemActionMenu([
+            ...list.map(v => ({
+                label: v.name || t('Без названия'),
+                icon: v.id === activeId ? 'fa-check' : '',
+                onClick: () => {
+                    onPick(v.id);
+                    saveImageSettings();
+                    renderImageSettings();
+                },
+            })),
+            { label: createLabel, icon: 'fa-plus', onClick: onCreate },
+        ], anchor);
+    }
+
+    /** Верх страницы генератора: откуда настройки и что именно оттуда пришло. */
+    function renderImageSource() {
+        const cfg = getImageSettings();
+        const settings = getAllExtensionSettings();
+        const state = id => installedImageExtensions && (installedImageExtensions[id] === 'on' ? '' : installedImageExtensions[id] === 'off' ? t('выключено') : t('не установлено'));
+        const options = [
+            { value: 'own', label: t('Свои настройки') },
+            { value: 'auto', label: t('Определить автоматически') },
+            ...IMAGE_SOURCES.map(s => ({ value: s.id, label: [`${s.title} — ${s.author}`, state(s.id)].filter(Boolean).join(' · ') })),
+        ];
+        $('#nova-image-source').empty().append(options.map(o => $('<option>', { value: o.value, text: o.label }))).val(cfg.source);
+        renderChoices();
+
+        const source = getImageSource(currentImageSource());
+        $('#nova-image-external').css('display', source ? 'block' : 'none');
+        $('#nova-image-profile-test').css('display', getActiveImageProfile() ? '' : 'none');
+        $('#nova-image-profile-delete').css('display', cfg.source === 'own' && cfg.profiles.length ? '' : 'none');
+        if (cfg.source === 'own') return void $('#nova-image-source-note').text('');
+        if (!source) return void $('#nova-image-source-note').text(t('Ни одного подходящего расширения не нашлось.'));
+
+        const { profile, problem, detail } = readSourceProfile(source.id, settings);
+        const host = profile && (() => { try { return new URL(profile.endpoint).host; } catch { return ''; } })();
+        const about = profile ? [profile.model, host].filter(Boolean).join(' · ')
+            : problem === 'unsupported' ? `${detail}: ${t('через NOVA пока не рисует')}`
+            : t('Там не заполнены адрес, ключ или модель.');
+        $('#nova-image-source-note').text(cfg.source === 'auto' ? `${source.title} — ${source.author}. ${about}` : about);
+
+        const refs = listSourceReferences(source.id, settings, imageSourceEnv()).length;
+        const style = readSourceStyle(source.id, settings);
+        $('#nova-image-source-refs').prop('checked', cfg.source_refs !== false);
+        $('#nova-image-source-refs-sub').text(refs ? `${t('Для этого чата:')} ${refs}` : t('Для этого чата там пусто'));
+        $('#nova-image-source-style').prop('checked', cfg.source_style !== false);
+        $('#nova-image-source-style-sub').text(style.text ? style.name || t('Выбран') : t('Там не выбран, будет стиль NOVA'));
+    }
+
+    /** Подставляет сохранённые настройки во все страницы экрана. */
     function renderImageSettings() {
         const cfg = getImageSettings();
 
@@ -10351,35 +7481,13 @@ sketch or construction lines.`,
         $('#nova-image-max').val(cfg.max_per_batch);
         $('#nova-image-max-val').text(cfg.max_per_batch);
 
-        const active = getActiveImageProfile();
+        const active = getOwnImageProfile();
+        renderImageSource();
 
-        // Все списки — через свой компонент: нативный <select> на телефоне
-        // открывается системным пикером и выпадает из оформления расширения
-        $('#nova-image-profile-select-wrap').html(buildCustomSelect(
-            'nova-image-profile-list',
-            cfg.profiles.length
-                ? cfg.profiles.map(p => ({ value: p.id, label: escapeHtml(p.name || t('Без названия')) }))
-                : [{ value: '', label: t('— нет профилей, создайте —') }],
-            cfg.active_profile || cfg.profiles[0]?.id || '',
-        ));
         // Подключение может быть заимствовано — тогда свой редактор не нужен вовсе
-        const borrowed = cfg.use_sillyimages ? readSillyImagesProfile() : null;
-        $('#nova-image-use-sillyimages').prop('checked', !!cfg.use_sillyimages);
-        $('#nova-image-own-profile').css('display', cfg.use_sillyimages ? 'none' : 'flex');
-        const $info = $('#nova-image-sillyimages-info');
-        if (cfg.use_sillyimages) {
-            $info.css('display', 'block').html(borrowed
-                ? `${t('Подключение взято из sillyimages:')}<br>
-                   ${t('тип')} <b>${escapeHtml(borrowed.apiType)}</b>, ${t('модель')} <b>${escapeHtml(borrowed.model || '—')}</b><br>
-                   <span style="opacity:.7;">${escapeHtml(borrowed.endpoint)}</span><br>
-                   ${t('Менять их нужно там же, в настройках sillyimages.')}`
-                : t('Расширение sillyimages не найдено или в нём не заполнены эндпоинт и ключ.') + ' '
-                  + t('Настройте его либо снимите галочку и заведите профиль здесь.'));
-        } else {
-            $info.css('display', 'none');
-        }
-
-        $('#nova-image-profile-editor').css('display', active && !cfg.use_sillyimages ? 'block' : 'none');
+        $('#nova-image-own-profile').css('display', cfg.source === 'own' ? 'block' : 'none');
+        $('#nova-image-profile-editor').css('display', active ? 'flex' : 'none');
+        $('#nova-image-profile-create').css('display', cfg.profiles.length ? 'none' : 'flex');
 
         const type = ['gemini', 'naistera'].includes(active?.apiType) ? active.apiType : 'openai';
         $('#nova-image-type-select-wrap').html(buildCustomSelect('nova-image-profile-type', [
@@ -10409,23 +7517,17 @@ sketch or construction lines.`,
         }
         updateImageTypeRows();
 
+        // Последний вариант удалить нельзя — кнопки тогда нет
+        $('#nova-image-preset-delete').css('display', cfg.presets.length > 1 ? 'block' : 'none');
+        $('#nova-image-style-delete').css('display', cfg.styles.length > 1 ? 'block' : 'none');
+
         const preset = getActiveImagePreset();
-        $('#nova-image-preset-select-wrap').html(buildCustomSelect(
-            'nova-image-preset-list',
-            cfg.presets.map(p => ({ value: p.id, label: escapeHtml(p.name || t('Без названия')) })),
-            preset?.id || '',
-        ));
         if (preset) {
             $('#nova-image-preset-name').val(preset.name || '');
             $('#nova-image-preset-prompt').val(preset.prompt || '');
         }
 
         const style = getActiveImageStyle();
-        $('#nova-image-style-select-wrap').html(buildCustomSelect(
-            'nova-image-style-list',
-            cfg.styles.map(s => ({ value: s.id, label: escapeHtml(s.name || t('Без названия')) })),
-            style?.id || '',
-        ));
         if (style) {
             $('#nova-image-style-name').val(style.name || '');
             // .val() не порождает input — высоту после подстановки пресета ставим сами
@@ -10437,12 +7539,24 @@ sketch or construction lines.`,
 
         renderPhotoPermissions();
         renderReferenceSlots();
-        updateImageBadge();
+        updateImageSummaries();
     }
 
     // Списки моделей, подтянутые с провайдера, по id профиля. Живут до перезагрузки:
     // дёргать /v1/models на каждую перерисовку настроек незачем
     const imageModelCache = new Map();
+
+    async function loadNaisteraModels(profile) {
+        // Метка до запроса: перерисовка экрана не должна запускать второй такой же
+        imageModelCache.set(profile.id, NAISTERA_MODELS);
+        try {
+            imageModelCache.set(profile.id, await fetchNaisteraModels(profile.endpoint, profile.apiKey));
+            const own = getOwnImageProfile();
+            if (own?.id === profile.id && own.apiType === 'naistera') renderModelSelect(own);
+        } catch (e) {
+            console.warn('[NOVA] Список моделей Naistera не загрузился, показываю запасной', e);
+        }
+    }
 
     /** Модель — списком. Пока список не подтянут, показываем то, что уже выбрано. */
     function renderModelSelect(profile) {
@@ -10450,22 +7564,22 @@ sketch or construction lines.`,
         if (!$wrap.length) return;
 
         const current = String(profile?.model || '').trim();
-        let list = profile?.apiType === 'naistera'
-            ? NAISTERA_MODELS.slice()
-            : (imageModelCache.get(profile?.id) || []);
+        const isNaistera = profile?.apiType === 'naistera';
+        const cached = imageModelCache.get(profile?.id);
+        let list = (cached || (isNaistera ? NAISTERA_MODELS : [])).map(m => (typeof m === 'string' ? { id: m, name: m } : m));
+        // Список Naistera открытый — подтягиваем сами, без кнопки
+        if (isNaistera && !cached) loadNaisteraModels(profile);
 
         // Сохранённая модель может не встретиться в списке — не теряем её
-        if (current && !list.includes(current)) list = [current, ...list];
+        if (current && !list.some(m => m.id === current)) list = [{ id: current, name: isNaistera && cached ? `${current} · ${t('нет в списке')}` : current }, ...list];
 
         const $hint = $('#nova-image-model-hint');
         if (!list.length) {
             $wrap.html(buildCustomSelect('nova-image-profile-model', [{ value: '', label: t('— нажмите обновить —') }], ''));
-            $hint.text(t('Заполните URL и ключ, затем нажмите кнопку обновления рядом.'));
+            $hint.text(t('Впишите адрес и ключ, затем обновите список.'));
         } else {
-            $wrap.html(buildCustomSelect('nova-image-profile-model', list.map(m => ({ value: m, label: escapeHtml(m) })), current || list[0]));
-            $hint.text(profile?.apiType === 'naistera'
-                ? t('Список моделей Naistera фиксированный.')
-                : `${t('Загружено моделей:')} ${list.length}.`);
+            $wrap.html(buildCustomSelect('nova-image-profile-model', list.map(m => ({ value: escapeHtml(m.id), label: escapeHtml(m.name) })), current || list[0].id));
+            $hint.text('');
         }
     }
 
@@ -10484,9 +7598,7 @@ sketch or construction lines.`,
 
         const profiles = getActiveProfiles().filter(p => !p.isUser);
         if (!profiles.length) {
-            $box.append(`<div style="color: var(--nova-text-muted); font-size: 13px; opacity: 0.75; padding: 4px 0;">
-                ${t('Нет активных персонажей и NPC.')}
-            </div>`);
+            $box.append(`<p class="nova-note">${t('Нет активных персонажей и NPC.')}</p>`);
             return;
         }
 
@@ -10494,10 +7606,10 @@ sketch or construction lines.`,
             const handle = normHandle(p.handle);
             const allowed = canAttachPhoto(p.handle);
             $box.append(`
-                <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 5px 0; min-width: 0;">
-                    <input type="checkbox" class="nova-photo-allow" data-handle="${escapeHtml(handle)}" ${allowed ? 'checked' : ''} style="accent-color: var(--nova-accent); width: 17px; height: 17px; flex-shrink: 0;">
-                    <span class="nova-truncate" style="font-size: 14px;">${escapeHtml(p.name)}</span>
-                    <span class="nova-truncate" style="font-size: 12px; color: var(--nova-text-muted); flex-shrink: 1;">${escapeHtml(p.handle)}</span>
+                <label class="nova-row">
+                    ${renderThreadAvatar(p, 40)}
+                    <span class="nova-row-main"><span class="nova-row-title">${escapeHtml(p.name)}</span><span class="nova-row-sub">${escapeHtml(p.handle)}</span></span>
+                    <span class="nova-switch"><input type="checkbox" class="nova-photo-allow" data-handle="${escapeHtml(handle)}" ${allowed ? 'checked' : ''}><span class="nova-slider"></span></span>
                 </label>
             `);
         });
@@ -10564,56 +7676,48 @@ sketch or construction lines.`,
             }))
             .join('');
 
-        const title = ref.name || t('Без имени');
-        const boundLabel = describeReferenceBinding(ref, profiles);
-        const chips = [
-            ref.mode === 'always'
-                ? `<span class="nova-ref-chip accent">${t('Всегда')}</span>`
-                : `<span class="nova-ref-chip">${t('Когда в кадре')}</span>`,
-            boundLabel ? `<span class="nova-ref-chip">${escapeHtml(boundLabel)}</span>` : '',
-            ref.keywords.length ? `<span class="nova-ref-chip">${ref.keywords.length} ${t('кл. слов')}</span>` : '',
-        ].join('');
-
         return `
             <details class="nova-ref-item" data-id="${ref.id}">
-                <summary class="nova-ref-summary">
-                    <div class="nova-ref-mini">${ref.image
+                <summary class="nova-row nova-ref-summary">
+                    <span class="nova-ref-mini">${ref.image
                         ? `<img src="${escapeHtml(ref.image)}" alt="">`
-                        : '<i class="fa-solid fa-image"></i>'}</div>
-                    <div class="nova-ref-summary-text">
-                        <div class="nova-ref-title nova-truncate">${escapeHtml(title)}</div>
-                        <div class="nova-ref-chips">${chips}</div>
-                    </div>
-                    <i class="fa-solid fa-chevron-right nova-ref-chevron"></i>
+                        : '<i class="fa-solid fa-image"></i>'}</span>
+                    <span class="nova-row-main">
+                        <span class="nova-row-title">${escapeHtml(ref.name || t('Без имени'))}</span>
+                        <span class="nova-row-sub">${escapeHtml(referenceSummary(ref, profiles))}</span>
+                    </span>
+                    <i class="fa-solid fa-chevron-down nova-row-go"></i>
                 </summary>
-                <div class="nova-ref-card" data-id="${ref.id}">
-                    <div class="nova-ref-thumb" title="${t('Заменить изображение')}">
-                        ${ref.image ? `<img src="${escapeHtml(ref.image)}" alt="">` : '<i class="fa-solid fa-image"></i>'}
+                <div class="nova-form nova-ref-card" data-id="${ref.id}">
+                    <div class="nova-field-thumb">
+                        <button type="button" class="nova-ref-thumb" title="${t('Заменить изображение')}" aria-label="${t('Заменить изображение')}">${ref.image ? `<img src="${escapeHtml(ref.image)}" alt="">` : '<i class="fa-solid fa-image"></i>'}</button>
+                        <label class="nova-field"><span>${t('Имя')}</span><input type="text" class="nova-field-input nova-ref-name" value="${escapeHtml(ref.name)}"></label>
                     </div>
-                    <div class="nova-ref-fields">
-                        <input type="text" class="nova-image-field nova-ref-name" placeholder="${t('Имя (подписывается на картинке)')}" value="${escapeHtml(ref.name)}">
-                        <select class="nova-image-field nova-ref-handle" style="appearance: auto; cursor: pointer;">${options}</select>
-                        <textarea class="nova-image-field nova-autogrow nova-ref-keywords" rows="1" placeholder="${t('Ключевые слова через запятую')}">${escapeHtml(ref.keywords.join(', '))}</textarea>
-                        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-                            <select class="nova-image-field nova-ref-mode" style="flex: 1; min-width: 130px; appearance: auto; cursor: pointer;">
-                                <option value="auto"${ref.mode === 'auto' ? ' selected' : ''}>${t('Когда в кадре')}</option>
-                                <option value="always"${ref.mode === 'always' ? ' selected' : ''}>${t('Всегда')}</option>
-                            </select>
-                            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--nova-text-muted); font-size: 13px;">
-                                <input type="checkbox" class="nova-ref-label" ${ref.label ? 'checked' : ''} style="accent-color: var(--nova-accent); width: 16px; height: 16px;">
-                                ${t('Подпись')}
-                            </label>
-                            <div class="nova-icon-btn nova-ref-archive" title="${t('Убрать в архив')}" style="background: var(--nova-surface-hover); width: 32px; height: 32px;">
-                                <i class="fa-solid fa-box-archive"></i>
-                            </div>
-                            <div class="nova-icon-btn nova-ref-delete" title="${t('Удалить референс')}" style="background: var(--nova-surface-hover); width: 32px; height: 32px;">
-                                <i class="fa-solid fa-trash"></i>
-                            </div>
-                        </div>
+                    <label class="nova-field"><span>${t('Чья внешность')}</span><select class="nova-field-input nova-ref-handle">${options}</select></label>
+                    <label class="nova-field"><span>${t('Слова, по которым узнавать в кадре')}</span><textarea class="nova-field-input nova-autogrow nova-ref-keywords" rows="1" placeholder="${t('Через запятую')}">${escapeHtml(ref.keywords.join(', '))}</textarea></label>
+                    <label class="nova-row">
+                        <span class="nova-row-main"><span class="nova-row-title">${t('Прикладывать всегда')}</span><span class="nova-row-sub">${t('Иначе — только когда назван в кадре')}</span></span>
+                        <span class="nova-switch"><input type="checkbox" class="nova-ref-mode" ${ref.mode === 'always' ? 'checked' : ''}><span class="nova-slider"></span></span>
+                    </label>
+                    <label class="nova-row">
+                        <span class="nova-row-main"><span class="nova-row-title">${t('Подписать имя на картинке')}</span></span>
+                        <span class="nova-switch"><input type="checkbox" class="nova-ref-label" ${ref.label ? 'checked' : ''}><span class="nova-slider"></span></span>
+                    </label>
+                    <div class="nova-edit-actions">
+                        <button type="button" class="nova-pill nova-ref-archive">${t('В архив')}</button>
+                        <button type="button" class="nova-text-danger nova-ref-delete">${t('Удалить')}</button>
                     </div>
                 </div>
             </details>
         `;
+    }
+
+    /** Подпись свёрнутого референса: чей он и когда прикладывается. */
+    function referenceSummary(ref, profiles) {
+        return [
+            describeReferenceBinding(ref, profiles),
+            ref.mode === 'always' ? t('Всегда') : t('Когда в кадре'),
+        ].filter(Boolean).join(' · ');
     }
 
     function renderReferenceSlots() {
@@ -10630,11 +7734,7 @@ sketch or construction lines.`,
         const profiles = getActiveProfiles();
 
         if (!active.length) {
-            $list.append(`<div style="color: var(--nova-text-muted); font-size: 13px; opacity: 0.75; padding: 4px 0;">
-                ${archived.length
-                    ? t('Все референсы в архиве. Верните нужный ниже или загрузите новый.')
-                    : t('Референсов пока нет. Загрузите фото персонажа, чтобы он выглядел одинаково на всех картинках.')}
-            </div>`);
+            $list.append(`<p class="nova-note">${archived.length ? t('Все в архиве.') : t('Пока ничего нет.')}</p>`);
         } else {
             active.forEach(ref => $list.append(buildReferenceCard(ref, profiles)));
         }
@@ -10650,26 +7750,21 @@ sketch or construction lines.`,
         // Пустой архив не показываем вовсе — пока туда ничего не убирали,
         // лишний раздел в настройках только мешает
         $wrap.toggle(archived.length > 0);
-        $('#nova-image-refs-archive-count').text(archived.length || '');
         $box.empty();
 
         archived.forEach(ref => {
             const boundLabel = describeReferenceBinding(ref, profiles);
             $box.append(`
-                <div class="nova-ref-archived" data-id="${ref.id}">
-                    <div class="nova-ref-mini">${ref.image
+                <div class="nova-row nova-row-static nova-ref-archived" data-id="${ref.id}">
+                    <span class="nova-ref-mini">${ref.image
                         ? `<img src="${escapeHtml(ref.image)}" alt="">`
-                        : '<i class="fa-solid fa-image"></i>'}</div>
-                    <div class="nova-ref-summary-text">
-                        <div class="nova-ref-title nova-truncate">${escapeHtml(ref.name || t('Без имени'))}</div>
-                        <div class="nova-ref-chips">${boundLabel ? `<span class="nova-ref-chip">${escapeHtml(boundLabel)}</span>` : ''}</div>
-                    </div>
-                    <div class="nova-icon-btn nova-ref-restore" title="${t('Вернуть в работу')}" style="background: var(--nova-surface-hover); width: 32px; height: 32px; flex-shrink: 0;">
-                        <i class="fa-solid fa-rotate-left"></i>
-                    </div>
-                    <div class="nova-icon-btn nova-ref-delete" title="${t('Удалить навсегда')}" style="background: var(--nova-surface-hover); width: 32px; height: 32px; flex-shrink: 0;">
-                        <i class="fa-solid fa-trash"></i>
-                    </div>
+                        : '<i class="fa-solid fa-image"></i>'}</span>
+                    <span class="nova-row-main">
+                        <span class="nova-row-title">${escapeHtml(ref.name || t('Без имени'))}</span>
+                        <span class="nova-row-sub">${escapeHtml(boundLabel)}</span>
+                    </span>
+                    <button type="button" class="nova-row-btn nova-ref-delete" title="${t('Удалить навсегда')}" aria-label="${t('Удалить навсегда')}"><i class="fa-solid fa-trash"></i></button>
+                    <button type="button" class="nova-pill nova-ref-restore">${t('Вернуть')}</button>
                 </div>
             `);
         });
@@ -10682,7 +7777,12 @@ sketch or construction lines.`,
             const id = $(el).closest('.nova-ref-card, .nova-ref-archived').data('id');
             return getReferences().find(r => r.id === id) || null;
         };
-        const commit = () => { saveImageSettings(); };
+        const commit = () => { saveImageSettings(); updateImageSummaries(); };
+        const refreshRefSummary = (el, ref) => {
+            const $summary = $(el).closest('.nova-ref-item').find('.nova-ref-summary');
+            $summary.find('.nova-row-title').text(ref.name || t('Без имени'));
+            $summary.find('.nova-row-sub').text(referenceSummary(ref, getActiveProfiles()));
+        };
 
         $('#nova-image-refs-enabled').on('change', function() {
             getImageSettings().references_enabled = $(this).is(':checked');
@@ -10746,7 +7846,7 @@ sketch or construction lines.`,
 
         $(document).on('change', '.nova-ref-name', function() {
             const ref = findRef(this);
-            if (ref) { ref.name = $(this).val().trim(); commit(); }
+            if (ref) { ref.name = $(this).val().trim(); commit(); refreshRefSummary(this, ref); }
         });
 
         $(document).on('change', '.nova-ref-handle', function() {
@@ -10755,6 +7855,7 @@ sketch or construction lines.`,
             const handle = normHandle($(this).val());
             ref.handles = handle ? [handle] : [];
             commit();
+            refreshRefSummary(this, ref);
         });
 
         $(document).on('change', '.nova-ref-keywords', function() {
@@ -10766,7 +7867,7 @@ sketch or construction lines.`,
 
         $(document).on('change', '.nova-ref-mode', function() {
             const ref = findRef(this);
-            if (ref) { ref.mode = $(this).val() === 'always' ? 'always' : 'auto'; commit(); }
+            if (ref) { ref.mode = $(this).is(':checked') ? 'always' : 'auto'; commit(); refreshRefSummary(this, ref); }
         });
 
         $(document).on('change', '.nova-ref-label', function() {
@@ -10828,24 +7929,25 @@ sketch or construction lines.`,
     }
 
     function bindImageSettingsEvents() {
-        $('#nova-image-use-sillyimages').on('change', function() {
-            const cfg = getImageSettings();
-            cfg.use_sillyimages = $(this).is(':checked');
-            if (cfg.use_sillyimages && !readSillyImagesProfile()) {
-                toastr.warning(t('В sillyimages не заполнены эндпоинт и ключ — брать оттуда пока нечего.'), 'NOVA');
-            }
+        $('#nova-image-source').on('change', function() {
+            getImageSettings().source = String($(this).val() || 'own');
             saveImageSettings();
             renderImageSettings();
+        });
+        $('#nova-image-source-refs, #nova-image-source-style').on('change', function() {
+            getImageSettings()[this.id === 'nova-image-source-refs' ? 'source_refs' : 'source_style'] = this.checked;
+            saveImageSettings();
+            updateImageSummaries();
         });
 
         $('#nova-image-enabled').on('change', function() {
             const cfg = getImageSettings();
             cfg.enabled = $(this).is(':checked');
             if (cfg.enabled && !getActiveImageProfile()) {
-                toastr.warning(t('Сначала создайте профиль подключения для картинок.'), 'NOVA');
+                toastr.warning(t('Подключите генератор: Настройки → Генератор картинок.'), 'NOVA');
             }
             saveImageSettings();
-            updateImageBadge();
+            updateImageSummaries();
         });
 
         $('#nova-image-max').on('input', function() {
@@ -10853,7 +7955,7 @@ sketch or construction lines.`,
             cfg.max_per_batch = parseInt($(this).val(), 10) || 1;
             $('#nova-image-max-val').text(cfg.max_per_batch);
             saveImageSettings();
-            updateImageBadge();
+            updateImageSummaries();
         });
 
         // Раскрытие/выбор в кастомных списках блока картинок. Экран генерации
@@ -10871,7 +7973,7 @@ sketch or construction lines.`,
             // Тянем по тому, что сейчас в полях, а не по сохранённому профилю:
             // иначе сначала пришлось бы сохранять, а потом обновлять
             const cfg = getImageSettings();
-            const active = getActiveImageProfile();
+            const active = getOwnImageProfile();
             const draft = {
                 id: active?.id || '__draft',
                 apiType: String($('#nova-image-profile-type').attr('data-value') || 'openai'),
@@ -10884,7 +7986,8 @@ sketch or construction lines.`,
             try {
                 const models = await fetchImageModels(draft);
                 imageModelCache.set(draft.id, models);
-                renderModelSelect({ ...draft, model: draft.model || models[0] });
+                renderModelSelect({ ...draft, model: draft.model || models[0]?.id || models[0] });
+                saveImageProfile();
                 toastr.success(`${t('Загружено моделей:')} ${models.length}`, 'NOVA');
             } catch (e) {
                 console.error('[NOVA] Не удалось получить список моделей', e);
@@ -10896,20 +7999,33 @@ sketch or construction lines.`,
 
         // Кастомный список — это div: значение лежит в data-value, а событие
         // приходит от клика по пункту, а не от change нативного <select>
-        $(document).off('click.novaImgType').on('click.novaImgType', '#nova-image-profile-type .nova-select-option', () => {
-            setTimeout(updateImageTypeRows, 0);
+        $('#nova-image-profile-editor').on('click', '.nova-select-option', function() {
+            const isType = $(this).closest('#nova-image-profile-type').length > 0;
+            setTimeout(() => {
+                if (!isType) return saveImageProfile();
+                // Модели у каждого типа свои — прежняя к новому не подходит
+                const profile = getOwnImageProfile();
+                imageModelCache.delete(profile?.id);
+                const $endpoint = $('#nova-image-profile-endpoint');
+                const type = String($('#nova-image-profile-type').attr('data-value'));
+                if (type === 'naistera' && !$endpoint.val().trim()) $endpoint.val(NAISTERA_URL);
+                else if (type !== 'naistera' && $endpoint.val().trim() === NAISTERA_URL) $endpoint.val('');
+                $('#nova-image-profile-model').attr('data-value', '');
+                saveImageProfile();
+                updateImageTypeRows();
+                renderModelSelect(profile);
+                saveImageProfile();
+            }, 0);
         });
+        $('#nova-image-profile-editor').on('change', 'input', e => saveImageProfile(e.target.id));
 
-        $(document).off('click.novaImgProfile').on('click.novaImgProfile', '#nova-image-profile-list .nova-select-option', function() {
+        $('.nova-image-profile-switch').on('click', (e) => {
             const cfg = getImageSettings();
-            const id = String($(this).data('value') || '');
-            if (!id || id === cfg.active_profile) return;
-            cfg.active_profile = id;
-            saveImageSettings();
-            renderImageSettings();
+            if (!cfg.profiles.length) return createImageProfile();
+            openImageVariantMenu(e.currentTarget, cfg.profiles, cfg.active_profile || cfg.profiles[0].id, t('Новый профиль'), id => { cfg.active_profile = id; }, createImageProfile);
         });
 
-        $('#nova-image-profile-new').on('click', async () => {
+        const createImageProfile = async () => {
             const name = await novaPrompt(t('Новый профиль'), t('Название профиля'));
             if (!name) return;
             const cfg = getImageSettings();
@@ -10928,34 +8044,34 @@ sketch or construction lines.`,
             cfg.active_profile = profile.id;
             saveImageSettings();
             renderImageSettings();
-        });
+        };
 
-        $('#nova-image-profile-save').on('click', () => {
+        // Без перерисовки полей: она съела бы клик, которым человек ушёл из поля
+        const saveImageProfile = (changedId = '') => {
             const cfg = getImageSettings();
-            const profile = getActiveImageProfile();
-            if (!profile) return;
+            const profile = getOwnImageProfile();
+            if (!profile || cfg.source !== 'own') return;
             profile.name = $('#nova-image-profile-name').val().trim() || t('Без названия');
             profile.apiType = String($('#nova-image-profile-type').attr('data-value') || 'openai');
             const endpointInput = $('#nova-image-profile-endpoint').val().trim();
-            if (endpointInput && !isAllowedImageEndpoint(endpointInput)) {
-                toastr.error(t('Нужен https:// (http — только для своей сети).'), 'NOVA');
-                return;
-            }
-            profile.endpoint = endpointInput;
+            if (!endpointInput || isAllowedImageEndpoint(endpointInput)) profile.endpoint = endpointInput;
+            else if (changedId === 'nova-image-profile-endpoint') toastr.error(t('Нужен https:// (http — только для своей сети).'), 'NOVA');
             const typedKey = $('#nova-image-profile-key').val().trim();
-            if (typedKey) profile.apiKey = typedKey;
+            if (typedKey) {
+                profile.apiKey = typedKey;
+                $('#nova-image-profile-key').val('').attr('placeholder', t('Ключ сохранён'));
+            }
             profile.model = String($('#nova-image-profile-model').attr('data-value') || '').trim();
             profile.aspect_ratio = String($('#nova-image-profile-aspect').attr('data-value') || '1:1');
             profile.image_size = String($('#nova-image-profile-imagesize').attr('data-value') || '1K');
             cfg.active_profile = profile.id;
             saveImageSettings();
-            renderImageSettings();
-            toastr.success(`${t('Профиль')} «${profile.name}» ${t('сохранён')}`, 'NOVA');
-        });
+            updateImageSummaries();
+        };
 
         $('#nova-image-profile-delete').on('click', () => {
             const cfg = getImageSettings();
-            const profile = getActiveImageProfile();
+            const profile = getOwnImageProfile();
             if (!profile) return;
             novaConfirm(`${t('Удалить профиль')} «${profile.name}»?`, () => {
                 cfg.profiles = cfg.profiles.filter(p => p.id !== profile.id);
@@ -10971,11 +8087,11 @@ sketch or construction lines.`,
             const $btn = $(this);
             if ($btn.prop('disabled')) return;
             const profile = getActiveImageProfile();
-            if (!profile) return;
+            if (!profile) return toastr.warning(t('Генератор картинок не подключён'), 'NOVA');
 
             $btn.prop('disabled', true).text(t('Проверяю...'));
             try {
-                const dataUrl = await generateNovaImage(
+                const dataUrl = await generateNovaImageCore(
                     'A simple test photo: a red apple on a wooden table, natural window light.',
                     profile,
                 );
@@ -10989,16 +8105,12 @@ sketch or construction lines.`,
             }
         });
 
-        $(document).off('click.novaImgPreset').on('click.novaImgPreset', '#nova-image-preset-list .nova-select-option', function() {
+        $('#nova-image-preset-switch').on('click', (e) => {
             const cfg = getImageSettings();
-            const id = String($(this).data('value') || '');
-            if (!id || id === cfg.active_preset) return;
-            cfg.active_preset = id;
-            saveImageSettings();
-            renderImageSettings();
+            openImageVariantMenu(e.currentTarget, cfg.presets, getActiveImagePreset()?.id, t('Новый промпт'), id => { cfg.active_preset = id; }, createImagePreset);
         });
 
-        $('#nova-image-preset-new').on('click', async () => {
+        const createImagePreset = async () => {
             const name = await novaPrompt(t('Новый промпт'), t('Название промпта'));
             if (!name) return;
             const cfg = getImageSettings();
@@ -11013,9 +8125,9 @@ sketch or construction lines.`,
             cfg.active_preset = preset.id;
             saveImageSettings();
             renderImageSettings();
-        });
+        };
 
-        $('#nova-image-preset-save').on('click', () => {
+        $('#nova-image-preset-name, #nova-image-preset-prompt').on('change', () => {
             const cfg = getImageSettings();
             const preset = getActiveImagePreset();
             if (!preset) return;
@@ -11023,8 +8135,7 @@ sketch or construction lines.`,
             preset.prompt = $('#nova-image-preset-prompt').val();
             cfg.active_preset = preset.id;
             saveImageSettings();
-            renderImageSettings();
-            toastr.success(`${t('Промпт')} «${preset.name}» ${t('сохранён')}`, 'NOVA');
+            updateImageSummaries();
         });
 
         $('#nova-image-preset-delete').on('click', () => {
@@ -11043,16 +8154,12 @@ sketch or construction lines.`,
             });
         });
 
-        $(document).off('click.novaImgStyle').on('click.novaImgStyle', '#nova-image-style-list .nova-select-option', function() {
+        $('#nova-image-style-switch').on('click', (e) => {
             const cfg = getImageSettings();
-            const id = String($(this).data('value') || '');
-            if (!id || id === cfg.active_style) return;
-            cfg.active_style = id;
-            saveImageSettings();
-            renderImageSettings();
+            openImageVariantMenu(e.currentTarget, cfg.styles, getActiveImageStyle()?.id, t('Новый стиль'), id => { cfg.active_style = id; }, createImageStyle);
         });
 
-        $('#nova-image-style-new').on('click', async () => {
+        const createImageStyle = async () => {
             const name = await novaPrompt(t('Новый стиль'), t('Название стиля'));
             if (!name) return;
             const cfg = getImageSettings();
@@ -11066,9 +8173,9 @@ sketch or construction lines.`,
             cfg.active_style = style.id;
             saveImageSettings();
             renderImageSettings();
-        });
+        };
 
-        $('#nova-image-style-save').on('click', () => {
+        $('#nova-image-style-name, #nova-image-style-text').on('change', () => {
             const cfg = getImageSettings();
             const style = getActiveImageStyle();
             if (!style) return;
@@ -11076,8 +8183,7 @@ sketch or construction lines.`,
             style.style = $('#nova-image-style-text').val().trim();
             cfg.active_style = style.id;
             saveImageSettings();
-            renderImageSettings();
-            toastr.success(`${t('Стиль')} «${style.name}» ${t('сохранён')}`, 'NOVA');
+            updateImageSummaries();
         });
 
         $('#nova-image-style-delete').on('click', () => {
@@ -11150,7 +8256,7 @@ sketch or construction lines.`,
         if (!$select.length) return;
 
         $select.empty();
-        $select.append($('<option>', { value: '', text: t('-- Главный API --') }));
+        $select.append($('<option>', { value: '', text: t('Главный API') }));
         profileEntries.forEach(entry => {
             const $option = $('<option>', {
                 value: entry.name,
@@ -11197,15 +8303,6 @@ sketch or construction lines.`,
         $('#nova-dm-history-size-val').text(dmHistoryValue === '0' ? t('без лимита') : dmHistoryValue);
         // Через normalize — иначе сохранённое от старых версий 'disabled' оставит селект пустым
         $('#nova-thinking-budget').val(normalizeReasoningEffort(getGenSetting(stContext, 'thinking_budget')));
-        $('#nova-thinking-hint').val(getGenSetting(stContext, 'thinking_hint'));
-        updateThinkingBadge();
-        $('#nova-thinking-hint-enabled').prop('checked', extensionSettings.NOVA.thinking_hint_enabled !== false);
-        $('#nova-start-reply-with').val(extensionSettings.NOVA.start_reply_with || '');
-        $('#nova-reasoning-prefix').val(extensionSettings.NOVA.reasoning_prefix ?? NOVA_GEN_DEFAULTS.reasoning_prefix);
-        $('#nova-reasoning-suffix').val(extensionSettings.NOVA.reasoning_suffix ?? NOVA_GEN_DEFAULTS.reasoning_suffix);
-        $('#nova-reasoning-auto-parse').prop('checked', extensionSettings.NOVA.reasoning_auto_parse !== false);
-        $('#nova-thinking-prompt').val(getGenSetting(stContext, 'thinking_prompt'));
-        $('#nova-thinking-prompt-enabled').prop('checked', !!extensionSettings.NOVA.thinking_prompt_enabled);
         if (extensionSettings.NOVA.include_char_card !== undefined) {
             $('#nova-include-char-card').prop('checked', extensionSettings.NOVA.include_char_card);
         }
@@ -11220,56 +8317,18 @@ sketch or construction lines.`,
         $('#nova-ui-language').val(extensionSettings.NOVA.ui_language === 'en' ? 'en' : 'ru');
         $('#nova-theme').val(extensionSettings.NOVA.theme === 'light' ? 'light' : 'dark');
 
+        updateSettingsSummaries();
         console.log(`[NOVA] Loaded ${profileNames.length} connection profiles.`);
     }
 
-    // Эталонный набор NPC папки Default — нужен для кнопки «Вернуть стандартных».
-    // name/desc/style — контент ролевой, поэтому у каждого NPC своя ru- и en-версия;
-    // остальные поля (handle/avatar/color) языка не имеют и одни на оба варианта.
-    const DEFAULT_NPCS_SEED = [
-            { id: 'n1', handle: '@meow_irl', avatar: '', color: '#ff9800', active: true,
-                ru: { name: 'котик щитпостер', desc: 'Постит абстрактные мемы, картинки с котами и экзистенциальный кризис.', style: 'всё с маленькой буквы, жиза, постирония' },
-                en: { name: 'shitposter cat', desc: 'Posts abstract memes, cat pictures, and existential crises.', style: 'everything lowercase, deadpan realism, post-irony' } },
-            { id: 'n2', handle: '@breaking_now', avatar: '', color: '#e91e63', active: true,
-                ru: { name: 'Global Updates', desc: 'Агрегатор новостей. Постит сухие факты о том, что происходит в мире.', style: 'Официальный тон, срочные новости, 🚨 BREAKING 🚨' },
-                en: { name: 'Global Updates', desc: 'A news aggregator. Posts dry facts about what is happening in the world.', style: 'Official tone, breaking news, 🚨 BREAKING 🚨' } },
-            { id: 'n3', handle: '@logic_enjoyer', avatar: '', color: '#607d8b', active: true,
-                ru: { name: 'Actually...', desc: 'Reply Guy. Приходит в чужие треды только для того, чтобы доказать, что автор не прав.', style: 'Начинает с "Технически...", ссылки на статьи, полное отсутствие эмпатии.' },
-                en: { name: 'Actually...', desc: 'A reply guy. Shows up in other people\'s threads solely to prove the author wrong.', style: 'Starts with "Actually...", links to articles, a complete absence of empathy.' } },
-            { id: 'n4', handle: '@main_character', avatar: '', color: '#ffb300', active: true,
-                ru: { name: 'Spark', desc: 'Синдром главного героя. Уверен, что любое событие в мире происходит из-за него или ради него.', style: 'Постоянно пишет про себя, драматизирует, "Я не могу поверить, что это случилось СО МНОЙ".' },
-                en: { name: 'Spark', desc: 'Main character syndrome. Convinced every event in the world happens because of them, or for them.', style: 'Constantly writes about themselves, dramatizes everything, "I can\'t believe this happened to ME".' } },
-            { id: 'n5', handle: '@based_sigma', avatar: '', color: '#e53935', active: true,
-                ru: { name: 'Альфа-Мыслитель', desc: 'Уверен, что женщины созданы для обслуживания мужчин. Агрессивно доказывает это в каждом треде, прикрываясь "биологией" и "природой".', style: 'Псевдонаучный сексизм, снобизм, обращается к женщинам "милочка". Часто приплетает эволюцию, обесценивает чужое мнение.' },
-                en: { name: 'Based Sigma', desc: 'Convinced women exist to serve men. Aggressively argues this in every thread, hiding behind "biology" and "nature".', style: 'Pseudo-scientific sexism, condescension, calls women "sweetheart". Frequently drags in evolution, dismisses other people\'s opinions.' } },
-            { id: 'n6', handle: '@brainrot_diary', avatar: '', color: '#4caf50', active: true,
-                ru: { name: 'delusional era ✨', desc: 'Ведет этот аккаунт исключительно ради своей гиперфиксации на Главном Герое (юзере). Пишет AU-зарисовки в телефоне и выкладывает их скриншотами. Готова отменить любого, кто криво посмотрит на её краша. Живет в выдуманных сценариях 24/7.', style: 'Эмоциональные качели. Постоянный спам буквами от переизбытка чувств (ахвхахвх), избыток плачущих и блестящих эмодзи (😭🤧✨💖). Использует фразы: «я буквально кричу», «почему он такой софт», «я не доживу до завтра».' },
-                en: { name: 'delusional era ✨', desc: 'Runs this account purely for their hyperfixation on the Main Character (the user). Writes AU snippets on their phone and posts them as screenshots. Ready to cancel anyone who so much as looks at their crush wrong. Lives in made-up scenarios 24/7.', style: 'Emotional rollercoaster. Constant spam of letters from an overflow of feelings (ahhhhh), excessive crying and sparkly emojis (😭🤧✨💖). Uses phrases like: "I\'m literally screaming", "why is he so soft", "I will not survive until tomorrow".' } },
-            { id: 'n7', handle: '@nanami_apologist', avatar: '', color: '#3f51b5', active: true,
-                ru: { name: 'nanami simp ☕', desc: 'Циничная лучшая подруга @brainrot_diary. В своей ленте постоянно жалуется на выгорание, симпит Нанами Кенто и регулярно напоминает подписчикам, что Годжо Сатору переоценен. Однако, как только первая девочка постит что-то про юзера, она тут же врывается в реплаи, чтобы агрессивно её поддержать.', style: 'Сухой сарказм, постирония, мемы по Магической Битве. Резко переключается на капс, когда комментирует посты подруги. Часто жалуется на усталость и отсутствие логики у других людей в ленте.' },
-                en: { name: 'nanami simp ☕', desc: 'The cynical best friend of @brainrot_diary. Constantly complains about burnout in her own feed, simps for Nanami Kento, and regularly reminds followers that Gojo Satoru is overrated. But the moment her friend posts something about the user, she instantly storms into the replies to aggressively back her up.', style: 'Dry sarcasm, post-irony, Jujutsu Kaisen memes. Switches sharply to all caps when commenting on her friend\'s posts. Frequently complains about being tired and about everyone else\'s lack of logic in the feed.' } },
-    ];
+    const DEFAULT_NPCS_SEED = DEFAULT_NPCS_SEED_DATA;
 
-    /** Собирает NPC из сида на языке ролевой — на момент вызова, не «вморожено» при загрузке модуля. */
     function buildDefaultNpc(seed) {
-        const lang = NovaPrompts.rp().code === 'en' ? seed.en : seed.ru;
-        return { id: seed.id, handle: seed.handle, avatar: seed.avatar, color: seed.color, active: seed.active, ...lang };
+        return buildDefaultNpcCore(seed, NovaPrompts.rp().code);
     }
 
-    /**
-     * Переводит НЕотредактированных дефолтных NPC (имя/био/стиль совпадают с одним из
-     * вариантов сида) на текущий язык ролевой. Ручные правки юзера не трогаем.
-     */
     function syncDefaultNpcsLanguage(npcs) {
-        const seedById = new Map(DEFAULT_NPCS_SEED.map(s => [s.id, s]));
-        const target = NovaPrompts.rp().code === 'en' ? 'en' : 'ru';
-        return npcs.map(npc => {
-            const seed = seedById.get(npc.id);
-            if (!seed) return npc;
-            const matches = v => npc.name === v.name && npc.desc === v.desc && npc.style === v.style;
-            if (!matches(seed.ru) && !matches(seed.en)) return npc;
-            return { ...npc, ...seed[target] };
-        });
+        return syncDefaultNpcsLanguageCore(npcs, NovaPrompts.rp().code);
     }
 
     const defaultFolder = {
@@ -11318,18 +8377,21 @@ sketch or construction lines.`,
         $('#nova-public-profile-name-large').text(profile.name);
         $('#nova-public-profile-handle').text(profile.handle);
         $('#nova-public-profile-bio').text(profile.desc || '');
-        if (profile.avatar) {
-            $('#nova-public-profile-avatar').attr('src', profile.avatar).show();
-        } else {
-            $('#nova-public-profile-avatar').hide();
-        }
+        // Писать можно тем, кто участвует в ленте: себе и случайному прохожему — нет
+        const contact = getActiveProfiles().find(p => !p.isUser && normHandle(p.handle) === normHandle(profile.handle));
+        $('#nova-public-profile-message').toggle(!!contact).off('click').on('click', () => {
+            $('#nova-view-public-profile, #nova-view-single-post').removeClass('active');
+            $('.nova-nav-btn[data-target="dms"]').click();
+            openDMWith(contact);
+        });
+        $('#nova-public-profile-avatar').html(renderThreadAvatar(profile, 72));
 
         // Шапка профиля: своя картинка либо однотонная заливка
         const $banner = $('#nova-public-profile-banner');
         if (profile.banner) {
             $banner.css({ 'background-image': cssImageUrl(profile.banner), 'background-color': 'transparent' });
         } else {
-            $banner.css({ 'background-image': 'none', 'background-color': profile.color || 'var(--nova-accent)' });
+            $banner.css({ 'background-image': 'none', 'background-color': 'var(--nova-surface-hover)' });
         }
 
         const userPosts = [];
@@ -11377,7 +8439,7 @@ sketch or construction lines.`,
                         <div class="nova-post-parent" style="padding: 12px 16px; border-bottom: 1px solid var(--nova-border); background: var(--nova-inset); margin-bottom: 0;">
                             <div style="font-size: 12px; color: var(--nova-text-muted); margin-bottom: 6px;"><i class="fa-solid fa-reply"></i> ${t('В ответ на')} ${escapeHtml(parent.handle)}</div>
                             <div style="display: flex; gap: 12px;">
-                                ${parent.avatar ? `<img src="${escapeHtml(parent.avatar)}" style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover;">` : `<div style="width: 24px; height: 24px; border-radius: 50%; background-color: ${safeColor(parent.color, '#333')}; color: white; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: bold;">${escapeHtml((parent.name || '?').charAt(0).toUpperCase())}</div>`}
+                                ${parent.avatar ? `<img src="${escapeHtml(parent.avatar)}" style="width: 24px; height: 24px; border-radius: 50%; object-fit: cover;">` : `<div style="width: 24px; height: 24px; border-radius: 50%; ${letterStyle(parent.color, '#333')} display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: bold;">${escapeHtml((parent.name || '?').charAt(0).toUpperCase())}</div>`}
                                 <div style="flex: 1;">
                                     <div style="font-size: 13px; font-weight: 600; display: inline-block;">${escapeHtml(parent.name)}</div>
                                     <div style="font-size: 13px; margin-top: 2px; color: var(--nova-text-muted);">${formatPostText(parent.text)}</div>
@@ -11391,7 +8453,7 @@ sketch or construction lines.`,
                     <div class="nova-post-container nova-long-pressable" data-item-type="post" data-index="${item.feedIndex}" style="cursor: pointer; border-bottom: 1px solid var(--nova-border); transition: background 0.2s;">
                         ${parentHtml}
                         <div class="nova-post" style="border-bottom: none; border-radius: 0;">
-                            ${item.avatar ? `<img src="${escapeHtml(item.avatar)}" class="nova-profile-avatar">` : `<div class="nova-profile-avatar" style="background-color: ${safeColor(item.color, '#333')}; color: white; font-weight: bold; font-size: 18px;">${escapeHtml((item.name || '?').charAt(0).toUpperCase())}</div>`}
+                            ${item.avatar ? `<img src="${escapeHtml(item.avatar)}" class="nova-profile-avatar">` : `<div class="nova-profile-avatar" style="${letterStyle(item.color, '#333')} font-weight: bold; font-size: 18px;">${escapeHtml((item.name || '?').charAt(0).toUpperCase())}</div>`}
                             <div class="nova-post-content">
                                 <div class="nova-post-header">
                                     <div class="nova-post-name">${escapeHtml(item.name)}</div>
@@ -11399,6 +8461,7 @@ sketch or construction lines.`,
                                     <div class="nova-post-time">· ${describePostAge(item)}</div>
                                 </div>
                                 <div class="nova-post-text">${formatPostText(item.text)}</div>
+                                ${renderPoll(item)}
                                 ${renderAttachedImage({...item, type: 'post', feedIndex: item.feedIndex})}
                                 ${renderMusicShare(item)}
                                 <div class="nova-post-stats">
@@ -11414,7 +8477,8 @@ sketch or construction lines.`,
             });
         };
         
-        $feed.off('click', '.nova-post-container').on('click', '.nova-post-container', function() {
+        $feed.off('click', '.nova-post-container').on('click', '.nova-post-container', function(e) {
+            if ($(e.target).closest(POST_OWN_CLICKS).length) return;
             const idx = $(this).data('index');
             openSinglePost(idx);
         });
@@ -11437,14 +8501,28 @@ sketch or construction lines.`,
         // Reset tabs to Posts on open
         $('#nova-view-public-profile .nova-profile-tab[data-tab="posts"]').click();
         
+        bringOverlayToFront(document.getElementById('nova-view-public-profile'));
         $('#nova-view-public-profile').addClass('active');
+    }
+
+    /** Случайный прохожий из ленты: карточки у него нет, берём имя и аватар из его поста. */
+    function findPostAuthor(posts, handle) {
+        for (const post of posts || []) {
+            if (normHandle(post.handle) === normHandle(handle)) {
+                return { name: post.name, handle: post.handle, avatar: post.avatar, color: post.color };
+            }
+            const inReplies = findPostAuthor(post.replies, handle);
+            if (inReplies) return inReplies;
+        }
+        return null;
     }
 
     $(document).on('click', '.nova-clickable-profile', function(e) {
         e.stopPropagation();
         const handle = $(this).data('handle');
         if (!handle) return;
-        const profile = getActiveProfiles().find(p => p.handle && p.handle.toLowerCase() === handle.toLowerCase());
+        const profile = getActiveProfiles().find(p => p.handle && p.handle.toLowerCase() === handle.toLowerCase())
+            || findPostAuthor(feedPosts, handle);
         if (profile) {
             openPublicProfile(profile);
         } else {
@@ -11452,6 +8530,46 @@ sketch or construction lines.`,
         }
     });
 
+
+    async function createPersona() {
+        const name = await novaPrompt(t('Новая персона'), t('Название (необязательно)'));
+        if (name === null) return;
+        const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+        if (!extensionSettings.NOVA) extensionSettings.NOVA = {};
+        const store = extensionSettings.NOVA;
+        if (!Array.isArray(store.personas)) store.personas = [];
+        if (!store.charProfiles) store.charProfiles = {};
+        const id = `persona_${Date.now()}`;
+        // Не привязана ни к какой персоне Таверны — самостоятельная, для ручного
+        // переключения. Привязывается автоматически, если вдруг совпадёт по аватарке
+        store.personas.push({ id, avatarId: null });
+        if (name && name.trim()) store.charProfiles[id] = { name: name.trim() };
+        store.activePersonaId = id;
+        saveSettingsDebounced();
+        renderCharsTab();
+        toastr.success(t('Персона создана'));
+    }
+
+    /** Меню «Сменить»: все персоны и создание новой. */
+    function openPersonaMenu(anchor) {
+        const stContext = SillyTavern.getContext();
+        const { extensionSettings, saveSettingsDebounced } = stContext;
+        const liveAvatarId = currentPersonaAvatarId();
+        const currentId = getActivePersonaEntry()?.id;
+        showItemActionMenu([
+            ...getPersonasList().map(p => ({
+                label: personaLabel(p, stContext, !!p.avatarId && p.avatarId === liveAvatarId),
+                icon: p.id === currentId ? 'fa-check' : '',
+                onClick: () => {
+                    if (p.id === currentId) return;
+                    extensionSettings.NOVA.activePersonaId = p.id;
+                    saveSettingsDebounced();
+                    renderCharsTab();
+                },
+            })),
+            { label: t('Новая персона'), icon: 'fa-plus', onClick: createPersona },
+        ], anchor);
+    }
 
     /** Подпись персоны для выпадающего списка: своё имя, иначе — живое из Таверны/её реестра персон. */
     function personaLabel(p, stContext, isLive) {
@@ -11469,7 +8587,7 @@ sketch or construction lines.`,
 
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         if (!stContext) {
-            $charList.append(`<div style="color: var(--nova-text-muted); font-size: 14px; text-align: center; padding: 12px;">${t('Ожидание загрузки чата...')}</div>`);
+            $charList.append(`<div class="nova-note">${t('Ожидание загрузки чата...')}</div>`);
             return;
         }
 
@@ -11489,17 +8607,6 @@ sketch or construction lines.`,
             }
             const activeEntry = getActivePersonaEntry();
             const selectedId = activeEntry?.id || personaList[0]?.id || null;
-
-            // Список персон — компактным выпадающим списком (как пресеты/стили),
-            // а не карточкой на каждую: с большим числом персон карточки мешались бы
-            $('#nova-persona-select-wrap').html(personaList.length
-                ? buildCustomSelect('nova-persona-list', personaList.map(p => ({
-                    value: p.id,
-                    label: escapeHtml(personaLabel(p, stContext, !!p.avatarId && p.avatarId === liveAvatarId)),
-                })), selectedId)
-                : buildCustomSelect('nova-persona-list', [{ value: '', label: t('— нет персон, создайте —') }], ''));
-            $('#nova-persona-delete-btn').prop('disabled', personaList.length === 0)
-                .css('opacity', personaList.length === 0 ? 0.5 : 1);
 
             if (!selectedId) {
                 // Персона Таверны не определена вовсе — прежнее поведение как заглушка
@@ -11533,7 +8640,7 @@ sketch or construction lines.`,
         }
 
         if (currentChars.length === 0) {
-            $charList.append(`<div style="color: var(--nova-text-muted); font-size: 14px; text-align: center; padding: 12px;">${t('Нет активных персонажей в чате.')}</div>`);
+            $charList.append(`<div class="nova-note">${t('Нет активных персонажей в чате.')}</div>`);
         } else {
             currentChars.forEach(char => {
                 // Крайний случай: у Таверны вообще нет активной персоны (user_avatar
@@ -11562,69 +8669,41 @@ sketch or construction lines.`,
                             </div>
 
                             ${char.isUser ? '' : `
-                            <label class="nova-switch nova-char-toggle-label" title="${t('Включить/Отключить персонажа в ленте')}" style="margin-right: 12px;">
+                            <label class="nova-switch nova-char-toggle-label" title="${t('Включить/Отключить персонажа в ленте')}">
                                 <input type="checkbox" class="nova-char-active-toggle" ${isDisabled ? '' : 'checked'}>
                                 <span class="nova-slider"></span>
                             </label>
                             `}
 
-                            <div class="nova-profile-toggle" title="${t('Настройки профиля')}"><i class="fa-solid fa-gear"></i></div>
+                            <button type="button" class="nova-profile-toggle nova-row-btn" title="${t('Изменить профиль')}" aria-label="${t('Изменить профиль')}"><i class="fa-solid fa-pen"></i></button>
                         </div>
                         <div class="nova-profile-body">
-                            <div style="display: flex; gap: 12px; margin-bottom: 12px;">
-                                <div style="flex: 1;">
-                                    <div style="font-size: 13px; color: var(--nova-text-muted); margin-bottom: 4px;">${t('Имя')}</div>
-                                    <input type="text" class="nova-input npc-name" value="${name}">
+                            <div class="nova-edit-cover">
+                                <div class="nova-banner-upload-wrapper" title="${t('Загрузить шапку профиля')}">
+                                    <img class="nova-banner-preview" alt="" src="${escapeHtml(genProfile?.banner || '')}" style="${genProfile?.banner ? '' : 'display: none;'}">
+                                    <i class="fa-solid fa-image nova-banner-empty-icon" style="${genProfile?.banner ? 'display: none;' : ''}"></i>
+                                    <button type="button" class="nova-banner-clear-btn" title="${t('Убрать шапку')}" style="${genProfile?.banner ? '' : 'display: none;'}"><i class="fa-solid fa-xmark"></i></button>
                                 </div>
-                                <div style="flex: 1;">
-                                    <div style="font-size: 13px; color: var(--nova-text-muted); margin-bottom: 4px;">${t('Юзернейм')}</div>
-                                    <input type="text" class="nova-input npc-handle" value="${handle}">
-                                </div>
-                            </div>
-
-                            <div style="margin-bottom: 12px;">
-                                <div style="font-size: 13px; color: var(--nova-text-muted); margin-bottom: 4px;">${t('Описание (био)')}</div>
-                                <textarea class="nova-input npc-desc" rows="2" style="resize: vertical;">${genProfile ? (genProfile.desc || '') : ''}</textarea>
-                            </div>
-
-                            <div style="margin-bottom: 12px;">
-                                <div style="font-size: 13px; color: var(--nova-text-muted); margin-bottom: 4px;">${t('Стиль постов')}</div>
-                                <input type="text" class="nova-input npc-style" value="${genProfile ? (genProfile.style || '') : ''}">
-                            </div>
-
-                            <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 12px;">
-                                <div style="position: relative; cursor: pointer;" class="nova-avatar-upload-wrapper" title="${t('Загрузить новый аватар')}">
-                                    <img class="nova-profile-avatar-preview" src="${escapeHtml(avatarUrl)}" style="width: 40px; height: 40px; border-radius: 50%; object-fit: cover;">
-                                    <div style="position: absolute; bottom: -4px; right: -4px; background: var(--nova-accent); color: white; border-radius: 50%; width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; font-size: 10px;"><i class="fa-solid fa-camera"></i></div>
+                                <div class="nova-avatar-upload-wrapper" title="${t('Загрузить новый аватар')}">
+                                    <img class="nova-profile-avatar-preview" alt="" src="${escapeHtml(avatarUrl)}" style="${avatarUrl ? '' : 'display: none;'}">
+                                    <i class="fa-solid fa-camera"></i>
                                 </div>
                                 <input type="file" class="nova-avatar-upload-input" accept="image/*" style="display: none;">
-                                <div style="position: relative; cursor: pointer; width: 96px; height: 32px; border-radius: 8px; overflow: hidden; background: var(--nova-surface-hover); border: 1px dashed var(--nova-border); display: flex; align-items: center; justify-content: center; flex-shrink: 0;" class="nova-banner-upload-wrapper" title="${t('Загрузить шапку профиля')}">
-                                    <img class="nova-banner-preview" src="${escapeHtml(genProfile && genProfile.banner ? genProfile.banner : '')}" style="width: 100%; height: 100%; object-fit: cover; ${genProfile && genProfile.banner ? '' : 'display: none;'}">
-                                    <i class="fa-solid fa-image nova-banner-empty-icon" style="font-size: 12px; color: var(--nova-text-muted); ${genProfile && genProfile.banner ? 'display: none;' : ''}"></i>
-                                    <button class="nova-banner-clear-btn" title="${t('Убрать шапку')}" style="position: absolute; top: 2px; right: 2px; background: rgba(0,0,0,0.6); color: white; border: none; width: 16px; height: 16px; border-radius: 50%; cursor: pointer; font-size: 9px; line-height: 1; padding: 0; ${genProfile && genProfile.banner ? '' : 'display: none;'}">
-                                        <i class="fa-solid fa-xmark"></i>
-                                    </button>
-                                </div>
                                 <input type="file" class="nova-banner-upload-input" accept="image/*" style="display: none;">
-                                <div style="font-size: 12px; color: var(--nova-text-muted);">${t('Аватарка и шапка профиля для соцсети.')}</div>
                             </div>
-
-                            <div style="margin-bottom: 12px;">
-                                <div style="font-size: 13px; color: var(--nova-text-muted); margin-bottom: 4px;">${t('Что изображено на аватарке (для НПС)')}</div>
-                                <textarea class="nova-input npc-avatar-desc" rows="1" style="resize: vertical;">${genProfile ? (genProfile.avatar_desc || '') : ''}</textarea>
+                            <div class="nova-field-pair">
+                                <label class="nova-field"><span>${t('Имя')}</span><input type="text" class="nova-field-input npc-name" value="${escapeHtml(name)}"></label>
+                                <label class="nova-field"><span>${t('Юзернейм')}</span><input type="text" class="nova-field-input npc-handle" value="${escapeHtml(handle)}"></label>
                             </div>
-
-                            <div style="display: flex; gap: 8px;">
-                                <button class="nova-generate-profile-btn" style="flex: 1; background:var(--nova-surface-hover);border:1px solid var(--nova-border);color:var(--nova-text);padding:8px;border-radius:8px;cursor:pointer;font-size:13px;display:flex;align-items:center;justify-content:center;gap:6px;transition:all 0.2s;">
-                                    <i class="fa-solid fa-wand-magic-sparkles"></i> ${t('Сгенерировать')}
-                                </button>
-                                <button class="nova-revert-profile-btn" style="flex: 1; background:var(--nova-surface);border:1px solid var(--nova-border);color:var(--nova-text);padding:8px;border-radius:8px;cursor:pointer;font-size:13px;display:none;align-items:center;justify-content:center;gap:6px;transition:all 0.2s;">
-                                    <i class="fa-solid fa-rotate-left"></i> ${t('Откатить')}
-                                </button>
-                                <button class="nova-save-profile-btn" style="flex: 1; background:var(--nova-accent);border:none;color:white;padding:8px;border-radius:8px;cursor:pointer;font-size:13px;display:flex;align-items:center;justify-content:center;gap:6px;transition:all 0.2s; font-weight: bold;">
-                                    <i class="fa-solid fa-floppy-disk"></i> ${t('Сохранить')}
-                                </button>
+                            <label class="nova-field"><span>${t('Описание (био)')}</span><textarea class="nova-field-input npc-desc" rows="3">${escapeHtml(genProfile?.desc || '')}</textarea></label>
+                            <label class="nova-field"><span>${t('Стиль постов')}</span><input type="text" class="nova-field-input npc-style" value="${escapeHtml(genProfile?.style || '')}"></label>
+                            <label class="nova-field"><span>${t('Что изображено на аватарке')}</span><textarea class="nova-field-input npc-avatar-desc" rows="2">${escapeHtml(genProfile?.avatar_desc || '')}</textarea></label>
+                            <div class="nova-edit-actions">
+                                <button type="button" class="nova-pill nova-generate-profile-btn"><i class="fa-solid fa-wand-magic-sparkles"></i> ${t('Сгенерировать')}</button>
+                                <button type="button" class="nova-pill nova-revert-profile-btn" style="display: none;"><i class="fa-solid fa-rotate-left"></i> ${t('Откатить')}</button>
+                                <button type="button" class="nova-pill primary nova-save-profile-btn">${t('Сохранить')}</button>
                             </div>
+                            ${char.isUser ? `<button type="button" id="nova-persona-delete-btn" class="nova-text-danger">${t('Удалить персону')}</button>` : ''}
                         </div>
                     </div>
                 `;
@@ -11724,7 +8803,7 @@ sketch or construction lines.`,
                         handle: newHandle,
                         name: $el.find('.npc-name').val(),
                         avatar: $el.data('custom-avatar') || (genProfile ? genProfile.custom_avatar : null) || (char.isUser && char.avatar ? `/User Avatars/${char.avatar}` : (char.avatar ? `/characters/${char.avatar}` : ''))
-                    });
+                    }, { allChats: true });
                     
                     $el.removeClass('expanded');
                 });
@@ -11784,6 +8863,8 @@ sketch or construction lines.`,
                 (char.isUser ? $personaSlot : $charList).append($el);
             });
         }
+        // Чат не открыт — раздел был бы пустым заголовком
+        $('#nova-chars-section').toggle($charList.children().length > 0);
     }
 
     // Обновляет аватарку карточки персонажа: и превью в теле, и картинку в шапке.
@@ -12146,9 +9227,9 @@ sketch or construction lines.`,
             banner: isEdit ? (npc.banner || null) : null,
         };
 
-        $('#nova-npc-editor-title').text(isEdit ? t('Редактировать НПС') : t('Создать НПС'));
+        $('#nova-npc-editor-title').text(isEdit ? t('Редактировать NPC') : t('Создать NPC'));
         $('#nova-save-manual-npc-text').text(isEdit ? t('Сохранить') : t('Создать'));
-        $('#nova-delete-npc-btn').css('display', isEdit ? 'flex' : 'none');
+        $('#nova-delete-npc-btn').toggle(isEdit);
 
         fillFolderSelect($('#nova-create-npc-folder-select'), npcEditorState.folderId);
         $('#nova-create-npc-name').val(isEdit ? npc.name : '');
@@ -12169,7 +9250,6 @@ sketch or construction lines.`,
         $('#nova-create-npc-banner-preview').attr('src', banner || '').toggle(!!banner);
         $('#nova-create-npc-banner-empty').toggle(!banner);
         $('#nova-create-npc-banner-clear').toggle(!!banner);
-        $('#nova-create-npc-banner-wrapper').css('border-style', banner ? 'solid' : 'dashed');
     }
 
     function renderNpcEditorAvatar() {
@@ -12177,14 +9257,15 @@ sketch or construction lines.`,
         const $preview = $('#nova-create-npc-avatar-preview');
         const $placeholder = $('#nova-create-npc-avatar-placeholder');
         const name = $('#nova-create-npc-name').val() || '?';
+        $('#nova-create-npc-avatar-clear').toggle(!!avatar);
 
         if (avatar) {
             $preview.attr('src', avatar).show();
-            $placeholder.hide();
+            $placeholder.attr('style', 'display:none;');
         } else {
             $preview.hide().attr('src', '');
             $placeholder
-                .css({ display: 'flex', 'background-color': $('#nova-create-npc-color').val() || '#607d8b' })
+                .attr('style', `display:flex;${letterStyle($('#nova-create-npc-color').val(), '#607d8b')}`)
                 .text(String(name).charAt(0).toUpperCase());
         }
     }
@@ -12234,7 +9315,7 @@ sketch or construction lines.`,
         } else {
             targetFolder.npcs.push({ id: 'npc_' + Date.now(), ...fields });
             saveFolders();
-            toastr.success(t('НПС создан!'));
+            toastr.success(t('NPC создан!'));
         }
 
         $('#nova-view-create-npc').removeClass('active');
@@ -12246,7 +9327,7 @@ sketch or construction lines.`,
     }
 
     async function deleteNpc(npc, onDone) {
-        const result = await Popup.show.confirm(t('Удалить NPC?'), `${t('Вы точно хотите удалить')} "${npc.name}"?`);
+        const result = await Popup.show.confirm(t('Удалить NPC?'), `${t('Вы точно хотите удалить')} "${escapeHtml(npc.name)}"?`);
         if (result !== POPUP_RESULT.AFFIRMATIVE) return;
 
         const folder = findNpcFolder(npc.id);
@@ -12278,76 +9359,64 @@ sketch or construction lines.`,
             const isCustom = folder.id !== 'default';
             
             const html = `
-                <div class="nova-folder-card" data-folder-id="${folder.id}">
-                    ${isArchive ? `
-                    <button class="nova-folder-unarchive-btn" title="${t('Добавить в этот чат')}" style="position:absolute;bottom:8px;left:8px;background:var(--nova-accent);border:none;color:white;width:24px;height:24px;border-radius:50%;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:11px;transition:all 0.2s;z-index:5;">
-                        <i class="fa-solid fa-plus"></i>
-                    </button>
-                    ` : `
-                    <label class="nova-folder-external-toggle" title="${t('Вкл/Выкл папку')}">
-                        <input type="checkbox" class="folder-master-toggle-outside" ${checkedAttr} style="accent-color: var(--nova-accent); width: 16px; height: 16px; margin: 0; cursor: pointer;">
+                <div class="nova-row nova-folder-row" role="button" tabindex="0" data-folder-id="${folder.id}">
+                    <span class="nova-row-ico"><i class="fa-solid ${folder.icon}"></i></span>
+                    <span class="nova-row-main">
+                        <span class="nova-row-title">${escapeHtml(folder.name)}</span>
+                        <span class="nova-row-sub">${folder.npcs.length} NPC</span>
+                    </span>
+                    ${isCustom ? `<button type="button" class="nova-row-btn nova-folder-menu-btn" title="${t('Действия')}" aria-label="${t('Действия')}"><i class="fa-solid fa-ellipsis"></i></button>` : ''}
+                    ${isArchive ? `<button type="button" class="nova-pill nova-folder-unarchive-btn">${t('Вернуть')}</button>` : `
+                    <label class="nova-switch" title="${t('Вкл/Выкл папку')}">
+                        <input type="checkbox" class="folder-master-toggle-outside" ${checkedAttr}>
+                        <span class="nova-slider"></span>
                     </label>`}
-                    ${isCustom && !isArchive ? `
-                    <button class="nova-folder-move-archive-btn" title="${t('В архив')}" style="position:absolute;bottom:8px;left:8px;background:var(--nova-tint);border:1px solid var(--nova-tint-border);color:var(--nova-text-muted);width:24px;height:24px;border-radius:50%;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:11px;transition:all 0.2s;z-index:5;">
-                        <i class="fa-solid fa-box-archive"></i>
-                    </button>` : ''}
-                    ${isCustom ? `
-                    <button class="nova-folder-delete-btn" title="${t('Удалить папку')}" style="position:absolute;bottom:8px;right:8px;color:#f44336;width:24px;height:24px;border-radius:50%;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:11px;transition:all 0.2s;z-index:5;">
-                        <i class="fa-solid fa-trash"></i>
-                    </button>` : ''}
-                    <i class="fa-solid ${folder.icon} nova-folder-icon"></i>
-                    <div class="nova-folder-name">${escapeHtml(folder.name)}</div>
-                    <div class="nova-folder-count">${folder.npcs.length} NPC</div>
                 </div>
             `;
             const $el = $(html);
-            
-            if (isArchive) {
-                $el.find('.nova-folder-unarchive-btn').on('click', (e) => {
-                    e.stopPropagation();
-                    // Добавляем этот чат к списку — папка остаётся активной и во всех,
-                    // где уже была, а не переезжает сюда одна
-                    if (!Array.isArray(folder.chatIds)) folder.chatIds = [];
-                    if (!folder.chatIds.includes(currentChatId)) folder.chatIds.push(currentChatId);
-                    saveFolders();
-                    toastr.success(`${t('Папка')} "${folder.name}" ${t('добавлена в этот чат')}`);
-                    renderProfilesTab();
-                });
-            } else {
-                $el.find('.folder-master-toggle-outside').on('click', (e) => {
-                    e.stopPropagation();
-                    folder.active = e.target.checked;
-                    saveFolders();
-                });
-            }
 
-            // Удаление кастомной папки
-            if (isCustom) {
-                $el.find('.nova-folder-delete-btn').on('click', async (e) => {
-                    e.stopPropagation();
-                    const result = await Popup.show.confirm(t('Удалить папку?'), `${t('Вы точно хотите удалить')} "${folder.name}"? ${t('Все её NPC будут удалены.')}`);
-                    if (result === POPUP_RESULT.AFFIRMATIVE) {
-                        const idx = customFolders.findIndex(f => f.id === folder.id);
-                        if (idx !== -1) customFolders.splice(idx, 1);
-                        saveFolders();
-                        toastr.success(`${t('Папка')} "${folder.name}" ${t('удалена')}`);
-                        renderProfilesTab();
-                    }
-                });
-            }
+            const unarchive = () => {
+                // Добавляем этот чат к списку — папка остаётся активной и во всех,
+                // где уже была, а не переезжает сюда одна
+                if (!Array.isArray(folder.chatIds)) folder.chatIds = [];
+                if (!folder.chatIds.includes(currentChatId)) folder.chatIds.push(currentChatId);
+                saveFolders();
+                toastr.success(`${t('Папка')} "${folder.name}" ${t('добавлена в этот чат')}`);
+                renderProfilesTab();
+            };
+            const archive = () => {
+                // Убираем только текущий чат из списка — в остальных, где папка
+                // была активна, она активной и остаётся
+                folder.chatIds = (Array.isArray(folder.chatIds) ? folder.chatIds : [])
+                    .filter(id => id !== currentChatId);
+                saveFolders();
+                toastr.success(`${t('Папка')} "${folder.name}" ${t('перемещена в Архив')}`);
+                renderProfilesTab();
+            };
+            const remove = async () => {
+                const result = await Popup.show.confirm(t('Удалить папку?'), `${t('Вы точно хотите удалить')} "${escapeHtml(folder.name)}"? ${t('Все её NPC будут удалены.')}`);
+                if (result !== POPUP_RESULT.AFFIRMATIVE) return;
+                const idx = customFolders.findIndex(f => f.id === folder.id);
+                if (idx !== -1) customFolders.splice(idx, 1);
+                saveFolders();
+                toastr.success(`${t('Папка')} "${folder.name}" ${t('удалена')}`);
+                renderProfilesTab();
+            };
 
-            if (isCustom && !isArchive) {
-                $el.find('.nova-folder-move-archive-btn').on('click', (e) => {
-                    e.stopPropagation();
-                    // Убираем только текущий чат из списка — в остальных, где папка
-                    // была активна, она активной и остаётся
-                    folder.chatIds = (Array.isArray(folder.chatIds) ? folder.chatIds : [])
-                        .filter(id => id !== currentChatId);
-                    saveFolders();
-                    toastr.success(`${t('Папка')} "${folder.name}" ${t('перемещена в Архив')}`);
-                    renderProfilesTab();
-                });
-            }
+            $el.find('.nova-switch').on('click', e => e.stopPropagation());
+            $el.find('.folder-master-toggle-outside').on('change', (e) => {
+                folder.active = e.target.checked;
+                saveFolders();
+            });
+            $el.find('.nova-folder-unarchive-btn').on('click', (e) => { e.stopPropagation(); unarchive(); });
+            $el.find('.nova-folder-menu-btn').on('click', (e) => {
+                e.stopPropagation();
+                showItemActionMenu([
+                    ...(isArchive ? [] : [{ label: t('В архив'), icon: 'fa-box-archive', onClick: archive }]),
+                    { label: t('Удалить папку'), icon: 'fa-trash', danger: true, onClick: remove },
+                ], e.currentTarget);
+            });
+            $el.on('keydown', (e) => { if (e.key === 'Enter' && e.target === $el[0]) openFolderOverlay(folder); });
 
             $el.on('click', () => openFolderOverlay(folder));
             
@@ -12357,6 +9426,9 @@ sketch or construction lines.`,
                 $foldersGrid.append($el);
             }
         });
+        const archived = $archiveGrid.children().length;
+        $('#nova-archive-btn').toggle(archived > 0).text(`${t('Архив')} · ${archived}`);
+        if (!archived) $archiveGrid.append(`<p class="nova-note">${t('Архив пуст.')}</p>`);
     }
 
     let currentOpenFolderId = null;
@@ -12370,16 +9442,11 @@ sketch or construction lines.`,
             return;
         }
         $bar.css('display', 'flex');
+        const empty = selectedNpcIds.size === 0;
+        const nowhere = getAllFolders().every(f => f.id === folder.id);
         $('#nova-folder-bulk-count').text(`${t('Выбрано:')} ${selectedNpcIds.size}`);
-
-        const $select = $('#nova-folder-bulk-move-select');
-        $select.empty();
-        getAllFolders()
-            .filter(f => f.id !== folder.id)
-            .forEach(f => $select.append($('<option>', { value: f.id, text: `→ ${f.name}` })));
-        if ($select.children().length === 0) {
-            $select.append($('<option>', { value: '', text: t('Нет других папок') }));
-        }
+        $('#nova-folder-bulk-move-btn, #nova-folder-bulk-copy-btn').prop('disabled', empty || nowhere).attr('title', nowhere ? t('Нет других папок') : '');
+        $('#nova-folder-bulk-delete-btn').prop('disabled', empty);
     }
 
     function openFolderOverlay(folder) {
@@ -12421,45 +9488,36 @@ sketch or construction lines.`,
             selectedNpcIds.clear();
             openFolderOverlay(folder);
         });
-        $('#nova-folder-select-mode-btn').css('background', npcSelectMode ? 'var(--nova-accent)' : 'var(--nova-surface-hover)');
+        $('#nova-folder-select-mode-btn').toggleClass('active', npcSelectMode);
 
-        $('#nova-folder-bulk-move-btn').off('click').on('click', () => {
-            const targetId = $('#nova-folder-bulk-move-select').val();
-            if (!targetId || selectedNpcIds.size === 0) return;
-            const target = getAllFolders().find(f => f.id === targetId);
-            const moving = folder.npcs.filter(n => selectedNpcIds.has(n.id));
-            moving.forEach(n => moveNpcToFolder(n, targetId));
-            toastr.success(`${t('Перемещено в')} «${target.name}»: ${moving.length}`);
-            selectedNpcIds.clear();
-            npcSelectMode = false;
-            renderProfilesTab();
-            openFolderOverlay(folder);
-        });
+        const bulkTo = (anchor, action, doneText) => {
+            const targets = getAllFolders().filter(f => f.id !== folder.id);
+            showItemActionMenu(targets.map(target => ({
+                icon: 'fa-folder', label: target.name, onClick: () => {
+                    const chosen = folder.npcs.filter(n => selectedNpcIds.has(n.id));
+                    chosen.forEach(n => action(n, target.id));
+                    toastr.success(`${doneText} «${escapeHtml(target.name)}»: ${chosen.length}`);
+                    selectedNpcIds.clear();
+                    npcSelectMode = false;
+                    renderProfilesTab();
+                    openFolderOverlay(folder);
+                },
+            })), anchor);
+        };
+        $('#nova-folder-bulk-move-btn').off('click').on('click', function() { bulkTo(this, moveNpcToFolder, t('Перемещено в')); });
+        $('#nova-folder-bulk-copy-btn').off('click').on('click', function() { bulkTo(this, copyNpcToFolder, t('Скопировано в')); });
 
-        $('#nova-folder-bulk-copy-btn').off('click').on('click', () => {
-            const targetId = $('#nova-folder-bulk-move-select').val();
-            if (!targetId || selectedNpcIds.size === 0) return;
-            const target = getAllFolders().find(f => f.id === targetId);
-            const copying = folder.npcs.filter(n => selectedNpcIds.has(n.id));
-            copying.forEach(n => copyNpcToFolder(n, targetId));
-            toastr.success(`${t('Скопировано в')} «${target.name}»: ${copying.length}`);
-            selectedNpcIds.clear();
-            npcSelectMode = false;
-            renderProfilesTab();
-            openFolderOverlay(folder);
-        });
-
-        $('#nova-folder-bulk-delete-btn').off('click').on('click', async () => {
+        $('#nova-folder-bulk-delete-btn').off('click').on('click', () => {
             if (selectedNpcIds.size === 0) return;
-            const result = await Popup.show.confirm(t('Удалить выбранных?'), `${t('Будет удалено NPC:')} ${selectedNpcIds.size}`);
-            if (result !== POPUP_RESULT.AFFIRMATIVE) return;
-            folder.npcs = folder.npcs.filter(n => !selectedNpcIds.has(n.id));
-            if (folder.id === 'default') defaultFolder.npcs = folder.npcs;
-            saveFolders();
-            selectedNpcIds.clear();
-            npcSelectMode = false;
-            renderProfilesTab();
-            openFolderOverlay(folder);
+            novaConfirm(`${t('Будет удалено NPC:')} ${selectedNpcIds.size}`, () => {
+                folder.npcs = folder.npcs.filter(n => !selectedNpcIds.has(n.id));
+                if (folder.id === 'default') defaultFolder.npcs = folder.npcs;
+                saveFolders();
+                selectedNpcIds.clear();
+                npcSelectMode = false;
+                renderProfilesTab();
+                openFolderOverlay(folder);
+            });
         });
 
         refreshBulkBar(folder);
@@ -12487,30 +9545,21 @@ sketch or construction lines.`,
         $list.empty();
 
         folder.npcs.forEach(npc => {
-            const initial = (npc.name || '?').charAt(0).toUpperCase();
-            const avatarHtml = npc.avatar
-                ? `<img src="${escapeHtml(npc.avatar)}" class="nova-profile-avatar" style="width:44px;height:44px;min-width:44px;">`
-                : `<div class="nova-profile-avatar" style="width:44px;height:44px;min-width:44px;background-color: ${safeColor(npc.color, '#607d8b')}; color: white; font-weight: bold; font-size: 18px;">${initial}</div>`;
-
             const otherFolders = getAllFolders().filter(f => f.id !== folder.id);
 
             const $el = $(`
-                <div class="nova-profile-card" data-npc="${npc.id}" style="padding: 12px; position: relative;">
-                    <div style="display: flex; align-items: center; gap: 12px;">
-                        ${npcSelectMode ? `<input type="checkbox" class="nova-npc-select" ${selectedNpcIds.has(npc.id) ? 'checked' : ''} style="width:18px;height:18px;accent-color: var(--nova-accent); cursor: pointer; flex-shrink: 0;">` : ''}
-                        ${avatarHtml}
-                        <div style="flex: 1; min-width: 0;">
-                            <div class="nova-profile-name" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(npc.name)}</div>
-                            <div class="nova-profile-handle" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(npc.handle)}</div>
-                        </div>
-                        <label class="nova-switch" title="${t('Включить NPC в ленте')}" style="margin: 0; flex-shrink: 0;">
-                            <input type="checkbox" class="npc-toggle-active" ${npc.active ? 'checked' : ''}>
-                            <span class="nova-slider"></span>
-                        </label>
-                        <button class="nova-npc-menu-btn" title="${t('Действия')}" style="background: transparent; border: none; color: var(--nova-text-muted); cursor: pointer; padding: 6px 4px; font-size: 16px; flex-shrink: 0;">
-                            <i class="fa-solid fa-ellipsis-vertical"></i>
-                        </button>
-                    </div>
+                <div class="nova-row nova-npc-row" data-npc="${npc.id}">
+                    ${npcSelectMode ? `<input type="checkbox" class="nova-npc-select" ${selectedNpcIds.has(npc.id) ? 'checked' : ''}>` : ''}
+                    ${renderThreadAvatar({ ...npc, color: npc.color || '#607d8b' }, 40)}
+                    <span class="nova-row-main">
+                        <span class="nova-row-title">${escapeHtml(npc.name)}</span>
+                        <span class="nova-row-sub">${escapeHtml(npc.handle)}</span>
+                    </span>
+                    ${npcSelectMode ? '' : `<button type="button" class="nova-row-btn nova-npc-menu-btn" title="${t('Действия')}" aria-label="${t('Действия')}"><i class="fa-solid fa-ellipsis"></i></button>
+                    <label class="nova-switch" title="${t('Включить NPC в ленте')}">
+                        <input type="checkbox" class="npc-toggle-active" ${npc.active ? 'checked' : ''}>
+                        <span class="nova-slider"></span>
+                    </label>`}
                 </div>
             `);
 
@@ -12547,8 +9596,7 @@ sketch or construction lines.`,
             $list.append(`
                 <div style="color: var(--nova-text-muted); text-align: center; padding: 32px 16px;">
                     <div style="margin-bottom: 12px;">${t('Папка пуста')}</div>
-                    <button class="nova-folder-empty-add" style="background: var(--nova-accent); color: white; border: none; padding: 10px 18px; border-radius: 12px; font-weight: 600; cursor: pointer;">
-                        <i class="fa-solid fa-user-plus"></i> ${t('Создать NPC')}
+                    <button type="button" class="nova-pill primary nova-folder-empty-add">${t('Создать NPC')}
                     </button>
                 </div>
             `);
@@ -12778,9 +9826,13 @@ sketch or construction lines.`,
         // прежний чат до следующего открытия панели, а saveFeed() тем временем может
         // затереть НОВЫЙ чат данными старого (см. защиту в saveFeed самой). loadFeed()
         // тут держит loadedFeedChatId в норме почти всегда, а не только когда повезёт.
+        detectImageExtensions();
         if (ctx?.eventSource && ctx?.eventTypes?.CHAT_CHANGED) {
+            chatBridge.start();
             ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
                 loadFeed();
+                chatBridge.applySettings();
+                chatBridge.scheduleSync(false);
                 if ($('#nova-view-feed').hasClass('active')) renderFeed();
                 if ($('#nova-view-dms').hasClass('active')) renderDMs();
                 updateRelationshipBadge();
@@ -12852,19 +9904,14 @@ sketch or construction lines.`,
 
         $('.nova-gallery-scope').each(function() {
             const on = $(this).data('scope') === galleryScope;
-            $(this).toggleClass('active', on)
-                .css({ background: on ? 'var(--nova-accent)' : 'transparent', color: on ? '#fff' : 'var(--nova-text-muted)' });
+            $(this).toggleClass('active', on);
         });
 
         $(document).off('click', '#nova-gallery-hide-user').on('click', '#nova-gallery-hide-user', function() {
             hideUserPhotosInGallery = !hideUserPhotosInGallery;
             renderGalleryTab();
         });
-        $('#nova-gallery-hide-user').css({
-            background: hideUserPhotosInGallery ? 'var(--nova-accent)' : 'transparent',
-            color: hideUserPhotosInGallery ? '#fff' : 'var(--nova-text-muted)',
-            borderColor: hideUserPhotosInGallery ? 'var(--nova-accent)' : 'var(--nova-border)',
-        });
+        $('#nova-gallery-hide-user').toggleClass('active', hideUserPhotosInGallery);
 
         const items = collectGalleryItems();
         $('#nova-gallery-count').text(items.length ? pluralUi(items.length, { ru: ['изображение', 'изображения', 'изображений'], en: ['image', 'images'] }) : '');
@@ -12902,6 +9949,9 @@ sketch or construction lines.`,
         });
     }
 
+    // Список «за кем следить» открыт: пока никого не выбрали — всегда, потом — по кнопке
+    let relationshipPickerOpen = false;
+
     function renderRelationshipsTab() {
         const $picker = $('#nova-relationship-picker');
         const $list = $('#nova-relationship-list');
@@ -12918,41 +9968,27 @@ sketch or construction lines.`,
 
         const profiles = getActiveProfiles().filter(p => !p.isUser);
 
-        $picker.empty();
-        if (!profiles.length) {
-            $picker.append(`<div style="color: var(--nova-text-muted); font-size: 13px; opacity: 0.75; padding: 4px 0;">${t('Нет активных персонажей и NPC.')}</div>`);
-        } else {
-            profiles.forEach(p => {
-                const key = normHandle(p.handle);
-                $picker.append(`
-                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 5px 0; min-width: 0;">
-                        <input type="checkbox" class="nova-relationship-track" data-handle="${escapeHtml(key)}" ${rel.tracked.includes(key) ? 'checked' : ''} style="accent-color: var(--nova-accent); width: 17px; height: 17px; flex-shrink: 0;">
-                        <span class="nova-truncate" style="font-size: 14px;">${escapeHtml(p.name)}</span>
-                        <span class="nova-truncate" style="font-size: 12px; color: var(--nova-text-muted); flex-shrink: 1;">${escapeHtml(p.handle)}</span>
-                    </label>
-                `);
-            });
-        }
+        const isTracked = p => rel.tracked.includes(normHandle(p.handle));
+        const tracked = profiles.filter(isTracked);
+        const others = profiles.filter(p => !isTracked(p));
+
+        const showPicker = !tracked.length || (relationshipPickerOpen && others.length > 0);
+        $('#nova-relationship-others').toggle(showPicker);
+        $('#nova-relationship-add').css('display', tracked.length && others.length && !showPicker ? 'flex' : 'none');
+        $picker.html(others.map(p => `
+            <button type="button" class="nova-row nova-relationship-track" data-handle="${escapeHtml(normHandle(p.handle))}" title="${t('Следить')}">
+                ${renderThreadAvatar(p, 40)}
+                <span class="nova-row-main"><span class="nova-row-title">${escapeHtml(p.name)}</span><span class="nova-row-sub">${escapeHtml(p.handle)}</span></span>
+                <i class="fa-solid fa-plus nova-row-go"></i>
+            </button>`).join('') || `<p class="nova-note">${t('Нет активных персонажей и NPC.')}</p>`);
 
         $list.empty();
-        const tracked = profiles.filter(p => rel.tracked.includes(normHandle(p.handle)));
-        if (!tracked.length) {
-            $list.append(`<div style="color: var(--nova-text-muted); text-align: center; padding: 32px 16px; line-height: 1.5;">
-                ${t('Пока никто не отслеживается.')}<br>${t('Отметьте героев выше — их симпатия появится здесь.')}
-            </div>`);
-            return;
-        }
-
         tracked.forEach(p => {
             const rec = getRelationshipRecord(p.handle);
             // Статус от модели приоритетнее — он приходит, только когда ей есть что
             // сказать точнее числа. Иначе — вычисленный из симпатии ярлык.
             const status = rec.status || relationshipStatusForAffinity(rec.affinity);
             const color = relationshipColorForAffinity(rec.affinity);
-            const avatarHtml = p.avatar
-                ? `<img src="${escapeHtml(p.avatar)}" class="nova-profile-avatar">`
-                : `<div class="nova-profile-avatar" style="background-color: ${safeColor(p.color, '#333')}; color: white; font-weight: bold; font-size: 18px;">${escapeHtml((p.name || '?').charAt(0).toUpperCase())}</div>`;
-
             // Дельта — только у самой реакции, которая её вызвала. Раньше та же
             // цифра дублировалась ещё и в шапке карточки рядом с процентом, что
             // выглядело избыточно и без единиц измерения было непонятно к чему
@@ -12964,19 +10000,15 @@ sketch or construction lines.`,
                 return `<span style="font-size: 11px; font-weight: 700; color: ${deltaColor}; flex-shrink: 0;">${delta > 0 ? '+' : ''}${formatAffinity(delta)}</span>`;
             };
 
-            const renderReaction = r => `
-                <div style="display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--nova-text-muted); padding: 8px 10px; background: var(--nova-inset); border-radius: 8px; line-height: 1.4;">
-                    ${deltaChip(r.delta)}<span style="flex: 1; min-width: 0;">${escapeHtml(r.text)}</span>
-                </div>
-            `;
+            const renderReaction = r => `<div class="nova-rel-reaction">${deltaChip(r.delta)}<span>${escapeHtml(r.text)}</span></div>`;
             // Только 3 последние сразу — остальное копится в истории (до 50 штук),
             // но захламляло бы карточку. Разворачивается по клику.
             const visibleReactions = rec.reactions.slice(0, 3);
             const extraReactions = rec.reactions.slice(3);
             const reactionsHtml = visibleReactions.map(renderReaction).join('')
-                || `<div style="font-size: 12px; color: var(--nova-text-muted); opacity: 0.6;">${t('Пока нет реакций.')}</div>`;
+                || `<div class="nova-rel-reaction"><span>${t('Пока нет реакций.')}</span></div>`;
             const moreHtml = extraReactions.length ? `
-                <div class="nova-relationship-toggle-more" style="font-size: 12px; color: var(--nova-accent); cursor: pointer; padding-top: 2px;">${t('Ещё')} ${extraReactions.length}</div>
+                <div class="nova-relationship-toggle-more">${t('Ещё')} ${extraReactions.length}</div>
                 <div class="nova-relationship-more" style="display: none; flex-direction: column; gap: 6px;">${extraReactions.map(renderReaction).join('')}</div>
             ` : '';
 
@@ -12996,29 +10028,19 @@ sketch or construction lines.`,
             // колонку рядом с процентом: длинная фраза от модели («лучшие друзья
             // с ноткой паники») там выталкивала имя персонажа в обрезанное «Трафа…»
             $list.append(`
-                <div class="nova-profile-card" data-handle="${escapeHtml(normHandle(p.handle))}" style="padding: 12px; display: flex; flex-direction: column; gap: 8px; border-left: 3px solid ${color};">
-                    <div style="display: flex; align-items: center; gap: 12px;">
-                        ${avatarHtml}
-                        <div style="flex: 1; min-width: 0;">
-                            <div class="nova-profile-name">${escapeHtml(p.name)}</div>
-                            <div class="nova-profile-handle">${escapeHtml(p.handle)}</div>
+                <div class="nova-rel-card" data-handle="${escapeHtml(normHandle(p.handle))}">
+                    <div class="nova-rel-head">
+                        ${renderThreadAvatar(p, 44)}
+                        <div class="nova-row-main">
+                            <span class="nova-row-title">${escapeHtml(p.name)}</span>
+                            <span class="nova-row-sub">${escapeHtml(status)}${tierBadge}</span>
                         </div>
-                        <div style="font-weight: 700; color: ${color}; font-size: 15px; flex-shrink: 0;">${formatAffinity(rec.affinity)}%</div>
-                        <div class="nova-relationship-reassess" title="${t('Пересчитать по контексту РП')}" style="cursor: pointer; color: var(--nova-text-muted); opacity: 0.6; padding: 4px; flex-shrink: 0;">
-                            <i class="fa-solid fa-wand-magic-sparkles"></i>
-                        </div>
-                        <div class="nova-relationship-reset" title="${t('Сбросить отношения')}" style="cursor: pointer; color: var(--nova-text-muted); opacity: 0.6; padding: 4px; flex-shrink: 0;">
-                            <i class="fa-solid fa-rotate-left"></i>
-                        </div>
+                        <b style="color: ${color};">${formatAffinity(rec.affinity)}%</b>
+                        <button type="button" class="nova-row-btn nova-rel-menu" title="${t('Действия')}" aria-label="${t('Действия')}"><i class="fa-solid fa-ellipsis"></i></button>
                     </div>
-                    <div style="font-size: 12px; color: var(--nova-text-muted); padding-left: 52px; line-height: 1.4; word-break: break-word;">${escapeHtml(status)}${tierBadge}</div>
-                    <div style="height: 6px; border-radius: 3px; background: var(--nova-surface-hover); overflow: hidden;">
-                        <div style="height: 100%; width: ${rec.affinity}%; background: ${color};"></div>
-                    </div>
-                    <div style="display: flex; flex-direction: column; gap: 6px;">
-                        ${reactionsHtml}
-                        ${moreHtml}
-                    </div>
+                    <div class="nova-rel-bar"><div style="width: ${rec.affinity}%; background: ${color};"></div></div>
+                    ${reactionsHtml}
+                    ${moreHtml}
                 </div>
             `);
         });
@@ -13062,34 +10084,28 @@ sketch or construction lines.`,
             $more.slideToggle(150);
             $(this).text(wasOpen ? `${t('Ещё')} ${$more.children().length}` : t('Свернуть'));
         });
-        $(document).on('change', '.nova-relationship-track', function() {
+        const setTracked = (key, on) => {
             const rel = getRelationshipSettings();
-            const key = String($(this).attr('data-handle') || '');
-            if (!key) return;
-            if ($(this).is(':checked')) {
-                if (!rel.tracked.includes(key)) rel.tracked.push(key);
-            } else {
-                rel.tracked = rel.tracked.filter(h => h !== key);
-            }
+            rel.tracked = rel.tracked.filter(h => h !== key);
+            if (on) rel.tracked.push(key);
             saveRelationshipSettings();
             renderRelationshipsTab();
+        };
+        $('#nova-relationship-add').on('click', () => {
+            relationshipPickerOpen = true;
+            renderRelationshipsTab();
+        });
+        $(document).on('click', '.nova-relationship-track', function() {
+            const key = String($(this).attr('data-handle') || '');
+            relationshipPickerOpen = false;
+            if (key) setTracked(key, true);
         });
 
         // Стартовая калибровка при первом теге иногда промахивается мимо очевидного
-        // из карточки/сюжета (например, супруг стартует с нейтральных 50%) — эта
-        // кнопка просит модель оценить отношения заново по всему контексту РП.
-        $(document).on('click', '.nova-relationship-reassess', async function(e) {
-            e.stopPropagation();
-            const $btn = $(this);
-            if ($btn.data('busy')) return;
-            const $card = $btn.closest('.nova-profile-card');
-            const handle = $card.attr('data-handle');
-            if (!handle) return;
-            const profile = getActiveProfiles().find(ap => normHandle(ap.handle) === handle);
-            if (!profile) return;
-
-            $btn.data('busy', true);
-            const $icon = $btn.find('i').removeClass('fa-wand-magic-sparkles').addClass('fa-spinner fa-spin');
+        // из карточки/сюжета (например, супруг стартует с нейтральных 50%) — пересчёт
+        // просит модель оценить отношения заново по всему контексту РП.
+        const reassess = async (profile, $btn) => {
+            $btn.prop('disabled', true).find('i').removeClass('fa-ellipsis').addClass('fa-spinner fa-spin');
             try {
                 await reassessRelationship(profile);
                 toastr.success(`${t('Отношения с')} «${profile.name}» ${t('пересчитаны')}`, 'NOVA');
@@ -13097,27 +10113,30 @@ sketch or construction lines.`,
                 console.error('[NOVA] Не удалось пересчитать отношения', err);
                 toastr.error(t('Не удалось пересчитать:') + ' ' + (err.message || ''));
             } finally {
-                $icon.removeClass('fa-spinner fa-spin').addClass('fa-wand-magic-sparkles');
-                $btn.data('busy', false);
+                $btn.prop('disabled', false).find('i').removeClass('fa-spinner fa-spin').addClass('fa-ellipsis');
             }
-        });
+        };
 
-        // Сброс — на случай тестовых прогонов или если герой свернул не туда:
-        // возвращает персонажа к нейтральным 50% и стирает историю реакций.
-        // Ссылки item.relationshipEvent на старые посты просто перестанут что-то
-        // находить при удалении — это безвредно, не ошибка.
-        $(document).on('click', '.nova-relationship-reset', function(e) {
-            e.stopPropagation();
-            const $card = $(this).closest('.nova-profile-card');
-            const handle = $card.attr('data-handle');
-            if (!handle) return;
-            const name = $card.find('.nova-profile-name').text() || handle;
-            novaConfirm(`${t('Сбросить отношения с')} «${name}»? ${t('Симпатия вернётся к 50%, история реакций сотрётся.')}`, () => {
-                const rel = getRelationshipSettings();
-                delete rel.data[handle];
-                saveRelationshipSettings();
-                renderRelationshipsTab();
-            });
+        // Сброс возвращает к нейтральным 50% и стирает историю реакций. Ссылки
+        // item.relationshipEvent на старые посты просто перестанут что-то находить
+        // при удалении — это безвредно, не ошибка.
+        const reset = (handle, name) => novaConfirm(`${t('Сбросить отношения с')} «${escapeHtml(name)}»? ${t('Симпатия вернётся к 50%, история реакций сотрётся.')}`, () => {
+            const rel = getRelationshipSettings();
+            delete rel.data[handle];
+            saveRelationshipSettings();
+            renderRelationshipsTab();
+        }, t('Сбросить'));
+
+        $(document).on('click', '.nova-rel-menu', function() {
+            const $btn = $(this);
+            const handle = $btn.closest('.nova-rel-card').attr('data-handle');
+            const profile = getActiveProfiles().find(ap => normHandle(ap.handle) === handle);
+            if (!profile) return;
+            showItemActionMenu([
+                { label: t('Пересчитать по ролевой'), icon: 'fa-wand-magic-sparkles', onClick: () => reassess(profile, $btn) },
+                { label: t('Сбросить до 50%'), icon: 'fa-rotate-left', onClick: () => reset(handle, profile.name) },
+                { label: t('Не следить'), icon: 'fa-eye-slash', onClick: () => setTracked(handle, false) },
+            ], this);
         });
     }
 
@@ -13130,7 +10149,7 @@ sketch or construction lines.`,
         const chatId = getCurrentChatId();
         const backups = ctx?.extensionSettings?.NOVA?.chatFeedBackups?.[chatId] || [];
         if (!backups.length) {
-            $list.append(`<div style="color: var(--nova-text-muted); font-size: 13px;">${t('Пока нет резервных копий для этого чата.')}</div>`);
+            $list.append(`<p class="nova-note">${t('Пока нет резервных копий для этого чата.')}</p>`);
             return;
         }
         // Новые сверху — так актуальные варианты восстановления видно без прокрутки
@@ -13138,9 +10157,12 @@ sketch or construction lines.`,
         backups.forEach((b, idx) => {
             const date = new Date(b.time).toLocaleString(locale, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
             const $row = $(`
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background: var(--nova-surface-hover); border-radius:8px; font-size:13px;">
-                    <span>${date} — ${b.postsCount} ${t('постов')}, ${b.threadsCount} ${t('переписок')}</span>
-                    <button class="nova-feed-backup-restore-btn" style="background: var(--nova-accent); color:white; border:none; padding:6px 10px; border-radius:6px; cursor:pointer; font-size:12px; flex-shrink:0;">${t('Восстановить')}</button>
+                <div class="nova-row nova-row-static">
+                    <span class="nova-row-main">
+                        <span class="nova-row-title">${date}</span>
+                        <span class="nova-row-sub">${pluralUi(b.postsCount, { ru: ['пост', 'поста', 'постов'], en: ['post', 'posts'] })}, ${pluralUi(b.threadsCount, { ru: ['переписка', 'переписки', 'переписок'], en: ['chat', 'chats'] })}</span>
+                    </span>
+                    <button type="button" class="nova-pill nova-feed-backup-restore-btn">${t('Восстановить')}</button>
                 </div>`);
             $row.find('.nova-feed-backup-restore-btn').on('click', () => restoreFeedBackup(chatId, idx));
             $list.prepend($row);
@@ -13189,26 +10211,25 @@ sketch or construction lines.`,
                 const summaryText = match[2];
 
                 const card = $(`
-                    <div class="nova-history-card" style="background: var(--nova-surface-hover); border-radius: 12px; padding: 12px; border: 1px solid var(--nova-border); border-left: 3px solid ${kind.color}; position: relative;">
-                        <div style="font-size: 12px; color: var(--nova-text-muted); margin-bottom: 6px;">
-                            <span style="color: ${kind.color}; font-weight: 700;">${kind.title}</span> ${t('· сообщение #')}${index}${t(', блок')} ${subIndex + 1}
+                    <div class="nova-history-card" style="--nova-marker-color: ${kind.color};">
+                        <div class="nova-history-head">
+                            <span>${kind.title}</span> ${t('· сообщение #')}${index}
+                            <button type="button" class="nova-row-btn nova-history-jump-btn" data-index="${index}" title="${t('Перейти к сообщению')}"><i class="fa-solid fa-arrow-up-right-from-square"></i></button>
+                            <button type="button" class="nova-row-btn nova-history-delete-btn" data-index="${index}" data-subindex="${subIndex}" title="${t('Удалить из памяти')}"><i class="fa-solid fa-trash"></i></button>
                         </div>
-                        <textarea class="nova-history-textarea" data-index="${index}" data-subindex="${subIndex}" style="box-sizing: border-box; width: 100%; min-height: 60px; background: var(--nova-inset); border: 1px solid var(--nova-border); border-radius: 8px; color: var(--nova-text); padding: 8px; font-family: inherit; resize: vertical;">${summaryText}</textarea>
-                        
-                        <div style="display: flex; gap: 8px; margin-top: 8px; justify-content: flex-end;">
-                            <button class="nova-history-jump-btn" data-index="${index}" style="background: var(--nova-surface); border: 1px solid var(--nova-border); color: var(--nova-text); padding: 6px 12px; border-radius: 8px; cursor: pointer;" title="${t('Перейти к сообщению')}"><i class="fa-solid fa-crosshairs"></i></button>
-                            <button class="nova-history-save-btn" data-index="${index}" data-subindex="${subIndex}" style="background: var(--nova-accent); border: none; color: white; padding: 6px 12px; border-radius: 8px; cursor: pointer;" title="${t('Сохранить изменения')}"><i class="fa-solid fa-check"></i></button>
-                            <button class="nova-history-delete-btn" data-index="${index}" data-subindex="${subIndex}" style="background: rgba(255,50,50,0.2); border: 1px solid rgba(255,50,50,0.5); color: #ff5555; padding: 6px 12px; border-radius: 8px; cursor: pointer;" title="${t('Удалить из памяти')}"><i class="fa-solid fa-trash"></i></button>
-                        </div>
+                        <textarea class="nova-field-input nova-history-textarea" rows="4" data-index="${index}" data-subindex="${subIndex}">${escapeHtml(summaryText)}</textarea>
+                        <button type="button" class="nova-pill primary nova-history-save-btn" data-index="${index}" data-subindex="${subIndex}" style="display: none;">${t('Сохранить изменения')}</button>
                     </div>
                 `);
+                // Кнопка сохранения нужна, только когда текст правда изменили
+                card.find('.nova-history-textarea').on('input', () => card.find('.nova-history-save-btn').show());
                 historyContainer.append(card);
                 subIndex++;
             }
         });
 
         if (count === 0) {
-            historyContainer.append(`<div style="text-align: center; color: var(--nova-text-muted); padding: 20px;">${t('Пока нет сохранённого контекста.')}</div>`);
+            historyContainer.append(`<p class="nova-note">${t('Пока ничего не вставлено.')}</p>`);
         }
     }
 
@@ -13278,19 +10299,8 @@ sketch or construction lines.`,
         const post = feedPosts[feedIndex];
         if (!post) return;
         const text = String(post.text || '');
-        const imagePath = post.image || '';
-        const imageThumb = post.thumbnail || '';
-
-        // Перечитываем сохранённый файл в data URL: без него модель не увидит фото
-        // заново и отреагирует вслепую, хотя картинка формально осталась при посте
-        let imageDataUrl = '';
-        if (imagePath) {
-            try {
-                imageDataUrl = `data:image/jpeg;base64,${await referenceToBase64(imagePath)}`;
-            } catch (e) {
-                console.warn('[NOVA] Не удалось перечитать фото поста для перегенерации', e);
-            }
-        }
+        const photo = pickPostPhoto(post);
+        const imageDataUrl = photo ? await readPostPhoto(photo.image) : '';
 
         const wasOpenAsSinglePost = $('#nova-view-single-post').hasClass('active');
         // Реакции NPC на этот пост сгенерировались в ТОЙ ЖЕ пачке (общий batchId) —
@@ -13305,17 +10315,57 @@ sketch or construction lines.`,
         if (wasOpenAsSinglePost) $('#nova-view-single-post').removeClass('active');
         renderFeed();
 
-        await generateFeed(text, { imagePath, imageThumb, imageDataUrl });
+        await generateFeed(text, {
+            photo, imageDataUrl,
+            music: post.musicShare || null,
+            poll: createPoll((post.poll?.options || []).map(o => o.text)),
+        });
     }
 
     /** Один и тот же список кнопок для постов, ответов и DM-сообщений. */
-    function showItemActionMenu(actions) {
+    /**
+     * Выбор в <select> — нашим меню: системный список не слушается стилей и вылезает за
+     * панель. Сам <select> остаётся источником значения, обработчики change не меняются.
+     */
+    function openSelectMenu(select) {
+        showItemActionMenu([...select.options].map(option => ({
+            label: option.text,
+            icon: option.selected ? 'fa-check' : '',
+            onClick: () => {
+                if (option.selected) return;
+                select.value = option.value;
+                $(select).trigger('change');
+            },
+        })), select);
+    }
+
+    function wireSelectMenus($root) {
+        $root.on('click', '.nova-row, .nova-field', function(e) {
+            const select = this.querySelector('select:not(.nova-choice-source)');
+            if (!select || $(e.target).closest('button').length) return;
+            // Без этого <label> повторит клик на самом <select>, и меню откроется дважды
+            e.preventDefault();
+            e.stopPropagation();
+            openSelectMenu(select);
+        });
+        $root.on('keydown', '.nova-row select, .nova-field select', function(e) {
+            if (!['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
+            e.preventDefault();
+            openSelectMenu(this);
+        });
+    }
+
+    /**
+     * Меню действий. С anchor — выпадает прямо у нажатого элемента, без него (долгое
+     * нажатие на пост) — внизу экрана.
+     */
+    function showItemActionMenu(actions, anchor = null) {
         $('#nova-item-action-menu').remove();
         if (!actions.length) return;
 
         const $menu = $(`
-            <div id="nova-item-action-menu" style="display: flex; position: absolute; inset: 0; z-index: 9999; justify-content: center; align-items: flex-end; background: rgba(0,0,0,0.5); padding: 20px; box-sizing: border-box;">
-                <div class="nova-item-action-list" style="background: var(--nova-dm-card, var(--nova-surface)); border: 1px solid var(--nova-dm-border, var(--nova-border)); border-radius: 16px; padding: 12px; width: 100%; max-width: 340px; display: flex; flex-direction: column; gap: 4px;"></div>
+            <div id="nova-item-action-menu">
+                <div class="nova-item-action-list"></div>
             </div>
         `);
         // find('div > div') возвращает пусто, пока $menu не вставлен в document —
@@ -13325,7 +10375,7 @@ sketch or construction lines.`,
         const $list = $menu.find('.nova-item-action-list');
         actions.forEach(action => {
             const $btn = $(`
-                <button style="display: flex; align-items: center; gap: 12px; background: transparent; border: none; color: ${action.danger ? '#f44336' : 'var(--nova-dm-card-text, var(--nova-text))'}; padding: 12px; border-radius: 10px; cursor: pointer; font-size: 15px; text-align: left; width: 100%;">
+                <button type="button"${action.danger ? ' class="danger"' : ''}>
                     <i class="fa-solid ${action.icon}" style="width: 20px;"></i> ${escapeHtml(action.label)}
                 </button>
             `);
@@ -13335,6 +10385,34 @@ sketch or construction lines.`,
 
         $menu.on('click', (e) => { if (e.target === $menu[0]) $menu.remove(); });
         $('#nova-backdrop').append($menu);
+        if (anchor) placeMenuAt($menu, $list, anchor);
+    }
+
+    /** Ставит меню под элементом (или над ним, если снизу тесно), не выходя за панель. */
+    function placeMenuAt($menu, $list, anchor) {
+        const GAP = 4;
+        const EDGE = 8;
+        $menu.addClass('anchored');
+        const list = $list[0];
+        const origin = $menu[0].getBoundingClientRect();
+        const panel = document.getElementById('nova-panel-container').getBoundingClientRect();
+        const at = anchor.getBoundingClientRect();
+        list.style.minWidth = `${Math.min(Math.max(at.width, 180), panel.width - EDGE * 2)}px`;
+        list.style.maxWidth = `${Math.min(340, panel.width - EDGE * 2)}px`;
+        if (at.width > 340) list.style.maxWidth = list.style.minWidth;
+
+        const below = panel.bottom - EDGE - at.bottom - GAP;
+        const above = at.top - GAP - panel.top - EDGE;
+        const up = list.offsetHeight > below && above > below;
+        list.style.maxHeight = `${up ? above : below}px`;
+        const top = up ? at.top - GAP - list.offsetHeight : at.bottom + GAP;
+        const left = Math.max(panel.left + EDGE, Math.min(at.right, panel.right - EDGE) - list.offsetWidth);
+        list.style.top = `${top - origin.top}px`;
+        list.style.left = `${left - origin.left}px`;
+
+        list.querySelector('.fa-check')?.closest('button').scrollIntoView({ block: 'nearest' });
+        // Размер окна изменился — меню оказалось бы не у своего элемента
+        $(window).one('resize', () => $menu.remove());
     }
 
     function showDeleteContextMenu(e, $el) {

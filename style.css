@@ -570,105 +570,15 @@ textarea.nova-autogrow {
 }
 
 /* РљР°СЂС‚РѕС‡РєР° СЂРµС„РµСЂРµРЅСЃР° РІРЅРµС€РЅРѕСЃС‚Рё */
-.nova-ref-card {
-    display: flex;
-    gap: 10px;
-}
-
-.nova-ref-thumb {
-    flex-shrink: 0;
-    overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-}
-
-.nova-ref-thumb img {
-    object-fit: cover;
-    display: block;
-}
-
-.nova-ref-fields {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    flex: 1;
-}
 
 /* Свёрнутая карточка референса: развёрнутый вид занимает ~180px, и десяток
    слотов превращал настройки в бесконечную простыню. Правка — по клику. */
-.nova-ref-item {
-    overflow: hidden;
-}
-
-.nova-ref-summary {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    cursor: pointer;
-    list-style: none;
-    user-select: none;
-}
 
 /* Родная стрелка <details> — своя есть в разметке */
-.nova-ref-summary::-webkit-details-marker { display: none;
-}
-.nova-ref-summary::marker { content: '';
-}
-
-.nova-ref-mini {
-    flex-shrink: 0;
-    overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-
-.nova-ref-mini img {
-    object-fit: cover;
-    display: block;
-}
-
-.nova-ref-summary-text {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-}
-
-.nova-ref-chips {
-    display: flex;
-    gap: 5px;
-    flex-wrap: wrap;
-}
-
-.nova-ref-chip {
-    white-space: nowrap;
-}
-
-.nova-ref-chevron {
-    flex-shrink: 0;
-    transition: transform 0.2s;
-}
-
-.nova-ref-item[open] .nova-ref-chevron {
-    transform: rotate(90deg);
-}
 
 /* Внутри <details> карточка уже в своей рамке — вторую убираем */
 
 /* Строка архива: только опознать и вернуть, редактировать там нечего */
-.nova-ref-archived {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    opacity: 0.75;
-}
-
-.nova-ref-archived:hover {
-    opacity: 1;
-}
 
 /* Р“Р°Р»РµСЂРµСЏ СЃРіРµРЅРµСЂРёСЂРѕРІР°РЅРЅРѕРіРѕ */
 .nova-gallery-grid {
@@ -811,18 +721,6 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
 /* РљР°СЂС‚РёРЅРєР° РІРЅСѓС‚СЂРё РїРѕСЃС‚Р° Рё РІРЅСѓС‚СЂРё СЃРѕРѕР±С‰РµРЅРёСЏ DM */
 .nova-attached-image {
     display: block;
-    /* В треде поста (openSinglePost) картинка — ПРЯМОЙ потомок .nova-post
-       с flex-direction:column, а у .nova-post нет своего align-items — значит
-       stretch по умолчанию. В обычной ленте той же беды нет: там картинка
-       вложена ещё на уровень глубже, внутрь .nova-post-content, и растяжение
-       flex-контейнера до неё не доходит. Stretch тянет img на всю ширину
-       поста независимо от реальных пропорций файла, а object-fit: contain
-       потом честно вписывает узкую картинку в этот раздутый бокс чёрными
-       полями по бокам — сами чёрные поля тут ни при чём, дело только в
-       ширине бокса. align-self перебивает stretch именно для этого элемента,
-       не трогая раскладку остальных детей контейнера. Center вместо
-       flex-start — визуально приятнее, картинка не липнет к левому краю. */
-    align-self: center;
     object-fit: contain;
     cursor: pointer;
     /* Без этого долгое нажатие на картинку в мобильном Chrome открывает НАТИВНОЕ меню
@@ -832,15 +730,6 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
     -webkit-user-select: none;
     user-select: none;
     -webkit-user-drag: none;
-}
-
-/* Фоновая перегенерация существующей картинки (вьюер закрыт, старое фото
-   ещё на месте) — обёртка получает то же выравнивание и отступ, что обычно
-   стоят прямо на img, раз сама img теперь внутри неё, без своих полей. */
-.nova-attached-image-wrap {
-    position: relative;
-    display: inline-flex;
-    align-self: center;
 }
 
 .nova-image-regenerating-badge {
@@ -1790,20 +1679,6 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
     .nova-fab.secondary:hover {
         background: var(--nova-surface-hover) !important;
     }
-    #nova-refresh-proxy-btn {
-        background: var(--nova-surface-hover) !important;
-        border: 1px solid var(--nova-border) !important;
-        color: var(--nova-text) !important;
-        width: 44px !important;
-        height: 40px !important;
-        border-radius: 8px !important;
-        padding: 0 !important;
-        margin: 0 !important;
-    }
-    #nova-refresh-proxy-btn:hover {
-        background: var(--nova-border) !important;
-        color: var(--nova-accent) !important;
-    }
     #nova-save-settings-btn {
         background: var(--nova-accent) !important;
     }
@@ -1859,86 +1734,6 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
         line-height: 1.45 !important;
         min-height: 38px !important;
         max-height: 240px !important;
-    }
-    .nova-ref-card {
-        background: var(--nova-inset) !important;
-        border: 1px solid var(--nova-border) !important;
-        border-radius: 12px !important;
-        padding: 10px !important;
-    }
-    .nova-ref-thumb {
-        width: 64px !important;
-        height: 64px !important;
-        border-radius: 10px !important;
-        background: var(--nova-surface-hover) !important;
-        border: 1px solid var(--nova-border) !important;
-        color: var(--nova-text-muted) !important;
-    }
-    .nova-ref-thumb img {
-        width: 100% !important;
-        height: 100% !important;
-    }
-    .nova-ref-fields {
-        min-width: 0 !important;
-    }
-    .nova-ref-item {
-        background: var(--nova-inset) !important;
-        border: 1px solid var(--nova-border) !important;
-        border-radius: 12px !important;
-    }
-    .nova-ref-summary {
-        padding: 8px 10px !important;
-    }
-    .nova-ref-item[open] .nova-ref-summary {
-        border-bottom: 1px solid var(--nova-border) !important;
-    }
-    .nova-ref-mini {
-        width: 38px !important;
-        height: 38px !important;
-        border-radius: 8px !important;
-        background: var(--nova-surface-hover) !important;
-        border: 1px solid var(--nova-border) !important;
-        color: var(--nova-text-muted) !important;
-        font-size: 13px !important;
-    }
-    .nova-ref-mini img {
-        width: 100% !important;
-        height: 100% !important;
-    }
-    .nova-ref-summary-text {
-        min-width: 0 !important;
-    }
-    .nova-ref-title {
-        font-size: 14px !important;
-        color: var(--nova-text) !important;
-        font-weight: 600 !important;
-    }
-    .nova-ref-chip {
-        font-size: 11px !important;
-        color: var(--nova-text-muted) !important;
-        background: var(--nova-surface-hover) !important;
-        border: 1px solid var(--nova-border) !important;
-        border-radius: 6px !important;
-        padding: 1px 6px !important;
-    }
-    .nova-ref-chip.accent {
-        color: var(--nova-accent) !important;
-        border-color: var(--nova-accent) !important;
-    }
-    .nova-ref-chevron {
-        color: var(--nova-text-muted) !important;
-        font-size: 12px !important;
-    }
-    .nova-ref-item .nova-ref-card {
-        background: transparent !important;
-        border: none !important;
-        border-radius: 0 !important;
-    }
-    .nova-ref-archived {
-        padding: 8px 10px !important;
-        background: var(--nova-inset) !important;
-        border: 1px solid var(--nova-border) !important;
-        border-radius: 12px !important;
     }
     .nova-gallery-grid {
         padding: 12px !important;
@@ -2041,11 +1836,53 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
         border: 1px solid var(--nova-border) !important;
         margin-top: 8px !important;
     }
-    .nova-attached-image-wrap {
+    /* Высокое фото — не выше 3:4, широкое — во всю ширину. cqw — ширина места под фото */
+    .nova-photo-frame {
+        --nova-photo-h: min(480px, 133cqw);
+        container-type: inline-size !important;
+        align-self: stretch !important;
         margin-top: 8px !important;
     }
-    .nova-attached-image-wrap .nova-attached-image {
-        margin-top: 0 !important;
+    .nova-photo-frame.reply {
+        --nova-photo-h: min(300px, 133cqw);
+    }
+    .nova-photo {
+        position: relative !important;
+        display: block !important;
+        width: fit-content !important;
+    }
+    #nova-single-post-main .nova-photo {
+        margin: 0 auto !important;
+    }
+    .nova-photo .nova-attached-image {
+        box-sizing: border-box !important;
+        width: auto !important;
+        height: auto !important;
+        min-width: min(calc(var(--nova-photo-h) * 0.75), 100cqw) !important;
+        max-width: 100cqw !important;
+        max-height: var(--nova-photo-h) !important;
+        margin: 0 !important;
+        border-radius: 16px !important;
+        object-fit: cover !important;
+    }
+    .nova-dm-photo-bubble {
+        flex: 1 !important;
+        min-width: 0 !important;
+        overflow: hidden !important;
+        font-size: 15px !important;
+        line-height: 1.4 !important;
+        word-break: break-word !important;
+    }
+    .nova-dm-photo-text {
+        padding: 10px 14px !important;
+    }
+    .nova-dm-photo-bubble .nova-photo-frame {
+        margin: 0 !important;
+    }
+    .nova-dm-photo-bubble .nova-attached-image {
+        width: 100cqw !important;
+        border: 0 !important;
+        border-radius: 0 !important;
     }
     .nova-image-regenerating-badge {
         width: 28px !important;
@@ -2252,7 +2089,7 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
         margin-top: 0 !important;
     }
     #nova-single-dm-header {
-        background: var(--nova-dm-surface, var(--nova-dm-header-bg)) !important;
+        background: var(--nova-dm-surface, var(--nova-header-bg)) !important;
         border-bottom: 1px solid var(--nova-dm-border, var(--nova-border)) !important;
     }
     #nova-single-dm-input-bar {
@@ -2544,7 +2381,7 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
         border: 1px solid var(--nova-border) !important;
         border-radius: 10px !important;
         padding: 4px !important;
-        max-height: 300px !important;
+        max-height: 360px !important;
         box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5) !important;
     }
     .nova-select-option {
@@ -2694,6 +2531,12 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
         -webkit-appearance: revert !important;
         accent-color: var(--nova-accent) !important;
         cursor: revert !important;
+    }
+
+    /* Кнопка без своих стилей — просто текст, а не серая системная с объёмной рамкой */
+    :is(#nova-backdrop, .nova-npc-menu) button {
+        border: 0 !important;
+        background-color: transparent !important;
     }
 
     :is(#nova-backdrop, .nova-npc-menu) input {
@@ -2962,5 +2805,2011 @@ details.nova-settings-group[open] > .nova-settings-summary > .nova-settings-chev
         font-size: 13px !important;
         font-family: inherit !important;
         outline: none !important;
+    }
+}
+
+/* ── Каркас v2 ───────────────────────────────────────────────────────────────
+   Верхняя панель (бренд слева, память/настройки/закрыть справа) и нижняя стопка:
+   кнопки ленты, плеер MoodTube, вкладки только с иконками.
+   Всё с !important: незаслойные правила выше (.nova-nav-btn.active::after, .nova-fab)
+   без него победили бы. Селекторы с id, чтобы не конфликтовать с оверлеями,
+   у которых тоже есть свой .nova-header. */
+@layer nova-components {
+    :root {
+        --nova-danger: #e0245e;
+        --nova-tab-h: 72px;
+    }
+    :root[data-nova-theme="light"] {
+        --nova-danger: #c2414b;
+    }
+
+    /* Верхняя панель */
+    #nova-panel-container > .nova-header {
+        padding: 0 6px 0 16px !important;
+        min-height: 53px !important;
+    }
+    #nova-panel-container > .nova-header .nova-header-brand {
+        font-size: 18px !important;
+        font-weight: 700 !important;
+        color: var(--nova-text) !important;
+    }
+    /* Название экрана уже в шапке — внутри вкладок не дублируем */
+    /* Опции ленты — только на самой ленте */
+    #nova-panel-container:not([data-nova-tab="feed"]) #nova-feed-options-container {
+        display: none !important;
+    }
+    #nova-panel-container > .nova-header .nova-header-actions {
+        gap: 0 !important;
+    }
+    #nova-panel-container > .nova-header .nova-icon-btn {
+        width: 44px !important;
+        height: 44px !important;
+        font-size: 18px !important;
+        color: var(--nova-text-muted) !important;
+    }
+    #nova-feed-options-container {
+        display: flex;
+        align-items: center;
+    }
+    #nova-feed-confirm-delete-btn {
+        margin-left: 8px !important;
+        border-color: transparent !important;
+        background: var(--nova-danger) !important;
+        color: #fff !important;
+    }
+    #nova-panel-container.nova-selecting[data-nova-tab="feed"] .nova-header-actions > .nova-icon-btn {
+        display: none !important;
+    }
+    #nova-panel-container > .nova-header #nova-header-menu {
+        background: transparent !important;
+        border: 0 !important;
+        padding: 0 !important;
+    }
+    #nova-panel-container > .nova-header .nova-icon-btn:hover {
+        color: var(--nova-text) !important;
+        background: var(--nova-surface-hover) !important;
+    }
+    #nova-panel-container > .nova-header #nova-header-menu.active {
+        color: var(--nova-accent) !important;
+    }
+
+    /* Содержимому вкладок — отступ под нижнюю стопку, больше, если играет трек */
+    #nova-panel-container .nova-content {
+        padding-bottom: var(--nova-tab-h) !important;
+    }
+    #nova-panel-container.nova-has-player .nova-content {
+        padding-bottom: calc(var(--nova-tab-h) + 70px) !important;
+    }
+
+    /* Стопка: поверх вкладок (z 30), под оверлеями (z 110+) */
+    #nova-dock {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 30;
+    }
+
+    /* Вкладки */
+    #nova-tabbar {
+        display: grid !important;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 4px;
+        padding: 6px 10px 10px !important;
+        background: var(--nova-header-bg) !important;
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border-top: 1px solid var(--nova-border) !important;
+    }
+    #nova-tabbar .nova-nav-btn {
+        width: auto !important;
+        height: 48px !important;
+        border-radius: 14px !important;
+        font-size: 22px !important;
+        color: var(--nova-text-muted) !important;
+    }
+    #nova-tabbar .nova-nav-btn i {
+        transition: transform 0.15s ease;
+    }
+    #nova-tabbar .nova-nav-btn:hover {
+        color: var(--nova-text) !important;
+        background: transparent !important;
+    }
+    #nova-tabbar .nova-nav-btn.active {
+        color: var(--nova-accent) !important;
+    }
+    #nova-tabbar .nova-nav-btn.active i {
+        transform: translateY(-3px);
+    }
+    /* Точка под активной вкладкой */
+    #nova-tabbar .nova-nav-btn::after,
+    #nova-tabbar .nova-nav-btn.active::after {
+        content: '' !important;
+        position: absolute !important;
+        bottom: 6px !important;
+        left: 50% !important;
+        width: 4px !important;
+        height: 4px !important;
+        margin-left: -2px !important;
+        border-radius: 50% !important;
+        background: var(--nova-accent) !important;
+        opacity: 0;
+        transform: scale(0.4) !important;
+        transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+    #nova-tabbar .nova-nav-btn.active::after {
+        opacity: 1 !important;
+        transform: scale(1) !important;
+    }
+    /* Бейдж (JS кладёт его инлайном в угол кнопки) — к иконке */
+    #nova-tabbar .nova-unread-badge {
+        top: 2px !important;
+        right: auto !important;
+        left: calc(50% + 6px) !important;
+        min-width: 14px !important;
+        height: 14px !important;
+        padding: 0 3px !important;
+        font-size: 10px !important;
+        line-height: 14px !important;
+        background: var(--nova-danger) !important;
+        border: 2px solid var(--nova-bg) !important;
+        box-sizing: content-box !important;
+    }
+
+    /* Кнопки ленты: «+» крупно и красиво, обновление — поменьше выше */
+    #nova-feed-fabs {
+        position: absolute !important;
+        right: 16px !important;
+        bottom: calc(100% + 12px) !important;
+        flex-direction: column !important;
+        align-items: center !important;
+        gap: 10px !important;
+        z-index: 31 !important;
+    }
+    #nova-create-post-btn {
+        width: 56px !important;
+        height: 56px !important;
+        border-radius: 50% !important;
+        border: 0 !important;
+        font-size: 22px !important;
+        color: #fff !important;
+        background: linear-gradient(145deg, var(--nova-accent), var(--nova-accent-hover)) !important;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
+    }
+    #nova-create-post-btn:hover {
+        background: linear-gradient(145deg, var(--nova-accent), var(--nova-accent-hover)) !important;
+        transform: translateY(-1px);
+    }
+    #nova-create-post-btn:active {
+        transform: scale(0.94);
+    }
+    /* Плеер MoodTube: карточка над вкладками */
+    #nova-dock #nova-now-playing {
+        position: relative !important;
+        top: auto !important;
+        gap: 0 !important;
+        margin: 0 10px 8px !important;
+        padding: 8px 8px 11px !important;
+        overflow: hidden;
+        border: 1px solid var(--nova-accent) !important;
+        border-radius: 16px !important;
+        background: var(--nova-dm-header-bg) !important;
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        color: var(--nova-text) !important;
+        font-size: 15px !important;
+    }
+    #nova-dock .nova-now-playing-row {
+        gap: 10px !important;
+    }
+    #nova-dock .nova-now-playing-row > i.fa-music {
+        display: grid !important;
+        place-items: center;
+        width: 42px;
+        height: 42px;
+        font-size: 18px;
+        border-radius: 11px;
+        color: #fff !important;
+        background: linear-gradient(135deg, var(--nova-accent), color-mix(in srgb, var(--nova-accent) 55%, #000));
+    }
+    #nova-dock .nova-now-playing-info {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    #nova-dock #nova-now-playing-title {
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--nova-text);
+    }
+    #nova-dock .nova-now-playing-sub {
+        font-size: 12px;
+        color: var(--nova-text-muted);
+    }
+    #nova-dock .nova-now-playing-controls {
+        gap: 0 !important;
+    }
+    #nova-dock .nova-now-playing-controls i {
+        display: grid !important;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        font-size: 15px !important;
+        border-radius: 10px;
+        opacity: 1;
+        color: var(--nova-text-muted) !important;
+    }
+    #nova-dock .nova-now-playing-controls i:hover {
+        color: var(--nova-text) !important;
+        background: var(--nova-surface-hover);
+    }
+    #nova-dock #nova-mt-playpause {
+        color: var(--nova-accent) !important;
+        background: var(--nova-tint);
+    }
+    #nova-dock #nova-mt-close {
+        margin-left: 0 !important;
+    }
+    /* Полоска прогресса — тонкая линия по нижнему краю карточки (зона нажатия шире) */
+    #nova-dock .nova-now-playing-progress-row {
+        position: absolute !important;
+        left: 0;
+        right: 0;
+        bottom: 0;
+    }
+    #nova-dock .nova-mt-time {
+        display: none !important;
+    }
+    #nova-dock .nova-mt-progress-track {
+        height: 3px !important;
+        border-radius: 0 !important;
+        background: var(--nova-border) !important;
+    }
+    #nova-dock .nova-mt-progress-track::before {
+        content: '';
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: -11px;
+        bottom: -8px;
+    }
+    #nova-dock .nova-mt-progress-fill {
+        border-radius: 0 2px 2px 0 !important;
+    }
+}
+
+/* ── Экраны v2: заголовки, папки, кнопки ─────────────────────────────────────
+   Инлайн-стили в шаблоне после promoteInlineStyles становятся !important,
+   поэтому здесь только то, что в разметке не задано инлайном. */
+@layer nova-components {
+    /* Пустая лента */
+    #nova-feed-container {
+        padding-bottom: 80px;
+    }
+    #nova-view-feed.active:has(.nova-feed-empty),
+    #nova-feed-container:has(> .nova-feed-empty) {
+        height: 100%;
+    }
+    #nova-feed-container:has(> .nova-feed-empty) {
+        padding: 0;
+    }
+    .nova-feed-empty {
+        display: grid;
+        place-items: center;
+        height: 100%;
+        color: var(--nova-text-muted);
+        font-size: 15px;
+        text-align: center;
+    }
+    #nova-feed-take {
+        display: block;
+        margin: 16px auto 0 !important;
+    }
+
+    /* Шапка: «назад» внутри настроек */
+    .nova-header-left {
+        display: flex;
+        align-items: center;
+        min-width: 0;
+    }
+    #nova-header-back {
+        place-items: center;
+        margin: 0 4px 0 -12px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        background: transparent !important;
+        color: var(--nova-text) !important;
+    }
+
+    /* Разделы и строки — общий вид настроек, персонажей и памяти */
+    .nova-section {
+        padding: 8px 0;
+    }
+    .nova-section + .nova-section {
+        border-top: 1px solid var(--nova-border);
+    }
+    .nova-section h2,
+    .nova-set-page h2 {
+        margin: 0 !important;
+        padding: 12px 16px 8px !important;
+        color: var(--nova-text) !important;
+        font-size: 17px !important;
+        font-weight: 700 !important;
+        line-height: 24px !important;
+    }
+    .nova-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100% !important;
+        min-height: 56px;
+        margin: 0 !important;
+        padding: 10px 16px !important;
+        box-sizing: border-box;
+        border: 0 !important;
+        border-radius: 0 !important;
+        background: transparent !important;
+        color: var(--nova-text) !important;
+        font-family: var(--nova-font) !important;
+        text-align: left;
+        cursor: pointer;
+        transition: background 0.15s;
+    }
+    @media (hover: hover) {
+        .nova-row:hover {
+            background: var(--nova-surface) !important;
+        }
+    }
+    .nova-row:active {
+        background: var(--nova-surface) !important;
+    }
+    .nova-row-static,
+    .nova-row-static:hover,
+    div.nova-row:not([role="button"]):hover {
+        background: transparent !important;
+        cursor: default;
+    }
+    .nova-row:disabled {
+        opacity: 0.6;
+        cursor: default;
+    }
+    .nova-row:focus-visible,
+    .nova-pill:focus-visible,
+    .nova-row-btn:focus-visible {
+        outline: 2px solid var(--nova-accent) !important;
+        outline-offset: -2px;
+    }
+    .nova-row-ico {
+        display: grid;
+        flex: 0 0 40px;
+        place-items: center;
+        height: 40px;
+        color: var(--nova-text-muted);
+        font-size: 18px;
+    }
+    /* Папка — предмет, как аватарка; действие — только синяя иконка */
+    .nova-folder-row .nova-row-ico {
+        border-radius: 50%;
+        background: var(--nova-surface);
+        color: var(--nova-text);
+        font-size: 16px;
+    }
+    #nova-view-history .nova-section > button.nova-row .nova-row-ico {
+        color: var(--nova-accent);
+    }
+    .nova-row-main {
+        display: flex;
+        flex: 1;
+        flex-direction: column;
+        min-width: 0;
+    }
+    .nova-row-title {
+        overflow: hidden;
+        font-size: 15px;
+        font-weight: 500;
+        line-height: 20px;
+        text-overflow: ellipsis;
+    }
+    .nova-row-sub {
+        overflow: hidden;
+        color: var(--nova-text-muted);
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 18px;
+        text-overflow: ellipsis;
+    }
+    .nova-row-sub:empty,
+    .nova-note:empty {
+        display: none;
+    }
+    .nova-row-go {
+        color: var(--nova-text-muted);
+        font-size: 13px;
+    }
+    .nova-row-value {
+        color: var(--nova-accent);
+        font-size: 14px;
+        font-weight: 700;
+    }
+    .nova-row-range {
+        flex-wrap: wrap;
+        cursor: default;
+    }
+    .nova-row-range:hover {
+        background: transparent !important;
+    }
+    .nova-row-range input[type="range"] {
+        flex: 0 0 100%;
+        width: 100% !important;
+        margin: 0 0 6px !important;
+        accent-color: var(--nova-accent);
+    }
+    .nova-row select {
+        width: auto !important;
+        max-width: 55% !important;
+        height: 40px !important;
+        margin: 0 !important;
+        padding: 0 20px 0 8px !important;
+        appearance: none !important;
+        border: 0 !important;
+        outline: 0 !important;
+        box-shadow: none !important;
+        background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%238899a6' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l4 4 4-4'/%3E%3C/svg%3E") no-repeat right center !important;
+        color: var(--nova-text-muted) !important;
+        font: 400 15px var(--nova-font) !important;
+        text-align: right;
+        text-align-last: right;
+        text-overflow: ellipsis;
+        cursor: pointer;
+    }
+    .nova-row select option {
+        background: var(--nova-surface);
+        color: var(--nova-text);
+    }
+    .nova-row select:focus-visible {
+        color: var(--nova-accent) !important;
+    }
+    .nova-row-btn {
+        display: grid !important;
+        flex: 0 0 40px;
+        place-items: center;
+        width: 40px !important;
+        height: 40px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 50% !important;
+        background: transparent !important;
+        color: var(--nova-text-muted) !important;
+        font-size: 15px !important;
+        cursor: pointer;
+    }
+    .nova-row-btn:hover {
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text) !important;
+    }
+    .nova-row-btn.active {
+        color: var(--nova-accent) !important;
+    }
+    .nova-row .nova-switch,
+    .nova-char-card .nova-switch {
+        flex: 0 0 36px;
+        margin: 0 !important;
+    }
+    .nova-note {
+        margin: 0 !important;
+        padding: 6px 16px 12px;
+        color: var(--nova-text-muted);
+        font-size: 13px;
+        line-height: 18px;
+    }
+    .nova-pill {
+        display: inline-flex;
+        flex-shrink: 0;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        height: 36px !important;
+        margin: 0 !important;
+        padding: 0 16px !important;
+        border: 1px solid var(--nova-border) !important;
+        border-radius: 18px !important;
+        background: transparent !important;
+        color: var(--nova-text) !important;
+        font: 700 14px var(--nova-font) !important;
+        cursor: pointer;
+    }
+    .nova-pill:hover {
+        background: var(--nova-surface-hover) !important;
+    }
+    .nova-pill.primary {
+        border-color: transparent !important;
+        background: var(--nova-accent) !important;
+        color: #fff !important;
+    }
+    .nova-pill.primary:hover {
+        background: var(--nova-accent-hover) !important;
+    }
+    .nova-text-danger {
+        height: 40px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        background: transparent !important;
+        color: var(--nova-danger) !important;
+        font: 500 14px var(--nova-font) !important;
+        cursor: pointer;
+    }
+
+    /* Поля ввода */
+    .nova-field {
+        display: flex;
+        flex: 1;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 0;
+        color: var(--nova-text-muted);
+        font-size: 13px;
+    }
+    .nova-field-pair {
+        display: flex;
+        gap: 12px;
+    }
+    .nova-field-input {
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 10px 12px !important;
+        box-sizing: border-box !important;
+        border: 1px solid var(--nova-border) !important;
+        border-radius: 10px !important;
+        outline: 0 !important;
+        box-shadow: none !important;
+        background: transparent !important;
+        color: var(--nova-text) !important;
+        font: 400 15px/20px var(--nova-font) !important;
+    }
+    textarea.nova-field-input {
+        resize: vertical;
+    }
+    .nova-field-input:focus {
+        border-color: var(--nova-accent) !important;
+    }
+    .nova-field-input::placeholder {
+        color: var(--nova-text-muted) !important;
+        opacity: 1;
+    }
+
+    /* Настройки: список, страницы внутри */
+    #nova-view-settings:not([data-page=""]) .nova-set-root,
+    .nova-set-page {
+        display: none;
+    }
+    #nova-view-settings[data-page="model"] [data-page="model"],
+    #nova-view-settings[data-page="context"] [data-page="context"],
+    #nova-view-settings[data-page="look"] [data-page="look"],
+    #nova-view-settings[data-page="storage"] [data-page="storage"] {
+        display: block;
+        padding: 8px 0 24px;
+    }
+    .nova-set-page > .nova-row ~ h2 {
+        margin-top: 8px !important;
+        border-top: 1px solid var(--nova-border) !important;
+        padding-top: 20px !important;
+    }
+
+    /* Персонажи */
+    .nova-char-card,
+    .nova-char-card .nova-profile-body {
+        border: 0 !important;
+        border-radius: 0 !important;
+        background: transparent !important;
+    }
+    .nova-char-card .nova-profile-header {
+        padding: 10px 16px !important;
+        cursor: default;
+    }
+    .nova-char-card .nova-profile-header:hover {
+        background: transparent !important;
+    }
+    .nova-char-card .nova-profile-avatar {
+        flex: 0 0 44px;
+        width: 44px !important;
+        height: 44px !important;
+    }
+    .nova-char-card .nova-profile-body {
+        padding: 4px 16px 16px !important;
+    }
+    .nova-char-card.expanded .nova-profile-body {
+        display: flex !important;
+        flex-direction: column;
+        gap: 14px;
+    }
+    .nova-char-card.expanded .nova-profile-toggle {
+        transform: none;
+        color: var(--nova-accent) !important;
+    }
+    .nova-edit-cover {
+        position: relative;
+        margin-bottom: 28px;
+    }
+    .nova-banner-upload-wrapper {
+        display: grid;
+        position: relative;
+        place-items: center;
+        aspect-ratio: 3;
+        overflow: hidden;
+        border-radius: 14px;
+        background: var(--nova-surface);
+        color: var(--nova-text-muted);
+        font-size: 20px;
+        cursor: pointer;
+    }
+    .nova-banner-upload-wrapper:hover {
+        background: var(--nova-surface-hover);
+    }
+    .nova-banner-preview {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+    .nova-banner-clear-btn {
+        position: absolute !important;
+        top: 8px;
+        right: 8px;
+        width: 32px !important;
+        height: 32px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 50% !important;
+        background: rgba(0, 0, 0, 0.7) !important;
+        color: #fff !important;
+        font-size: 14px !important;
+        cursor: pointer;
+    }
+    .nova-avatar-upload-wrapper {
+        display: grid;
+        position: absolute;
+        bottom: -28px;
+        left: 14px;
+        place-items: center;
+        width: 72px;
+        height: 72px;
+        overflow: hidden;
+        border: 3px solid var(--nova-bg);
+        border-radius: 50%;
+        background: var(--nova-surface-hover);
+        cursor: pointer;
+    }
+    .nova-profile-avatar-preview {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+    .nova-avatar-upload-wrapper i {
+        position: relative;
+        display: grid !important;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        background: rgba(0, 0, 0, 0.6);
+        color: #fff;
+        font-size: 14px;
+    }
+    .nova-edit-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+    .nova-edit-actions .nova-save-profile-btn {
+        margin-left: auto !important;
+    }
+
+    /* Фото и референсы: список, страницы внутри */
+    #nova-view-image-settings:not([data-page=""]) .nova-img-root,
+    .nova-img-page {
+        display: none;
+    }
+    #nova-view-image-settings[data-page="who"] .nova-img-page[data-page="who"],
+    #nova-view-image-settings[data-page="conn"] .nova-img-page[data-page="conn"],
+    #nova-view-image-settings[data-page="style"] .nova-img-page[data-page="style"],
+    #nova-view-image-settings[data-page="preset"] .nova-img-page[data-page="preset"],
+    #nova-view-image-settings[data-page="refs"] .nova-img-page[data-page="refs"] {
+        display: block;
+        padding: 8px 0 32px;
+    }
+    .nova-img-page h2 {
+        margin: 8px 0 0 !important;
+        padding: 20px 16px 8px !important;
+        border-top: 1px solid var(--nova-border) !important;
+        color: var(--nova-text) !important;
+        font-size: 17px !important;
+        font-weight: 700 !important;
+        line-height: 24px !important;
+    }
+    .nova-pill-row {
+        display: flex;
+        gap: 8px;
+        padding: 8px 16px;
+    }
+    .nova-form {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding: 8px 16px 16px;
+    }
+    .nova-form > .nova-row {
+        width: calc(100% + 32px) !important;
+        margin: 0 -16px !important;
+    }
+    .nova-form > .nova-row + .nova-row {
+        margin-top: -14px !important;
+    }
+    .nova-form .nova-text-danger {
+        align-self: flex-start;
+    }
+    .nova-edit-actions {
+        align-items: center;
+    }
+    .nova-edit-actions .nova-text-danger {
+        margin-left: auto !important;
+    }
+    .nova-field small:empty {
+        display: none;
+    }
+    .nova-field-with-btn {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+    }
+    .nova-field-with-btn > div {
+        flex: 1;
+        min-width: 0;
+    }
+    .nova-field .nova-select-trigger {
+        height: 42px !important;
+        border-radius: 10px !important;
+        background: transparent !important;
+    }
+    select.nova-field-input {
+        height: 42px !important;
+        padding-right: 32px !important;
+        appearance: none !important;
+        background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' fill='none' stroke='%238899a6' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l4 4 4-4'/%3E%3C/svg%3E") no-repeat right 12px center !important;
+        text-overflow: ellipsis;
+        cursor: pointer;
+    }
+    select.nova-field-input option {
+        background: var(--nova-surface);
+        color: var(--nova-text);
+    }
+    .nova-field-thumb {
+        display: flex;
+        align-items: flex-end;
+        gap: 12px;
+    }
+    .nova-field-thumb > .nova-pill {
+        height: 42px !important;
+        border-radius: 21px !important;
+    }
+    .nova-ref-thumb,
+    .nova-ref-mini {
+        display: grid !important;
+        flex-shrink: 0;
+        place-items: center;
+        overflow: hidden;
+        background: var(--nova-surface) !important;
+        color: var(--nova-text-muted) !important;
+    }
+    .nova-ref-thumb {
+        width: 88px !important;
+        height: 88px !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 14px !important;
+        font-size: 20px !important;
+        cursor: pointer;
+    }
+    .nova-ref-thumb:hover {
+        background: var(--nova-surface-hover) !important;
+    }
+    .nova-ref-mini {
+        width: 44px;
+        height: 44px;
+        border-radius: 10px;
+        font-size: 16px;
+    }
+    .nova-ref-thumb img,
+    .nova-ref-mini img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+    }
+    .nova-ref-summary {
+        list-style: none;
+    }
+    .nova-ref-summary::-webkit-details-marker {
+        display: none;
+    }
+    .nova-ref-item[open] .nova-ref-summary .nova-row-go {
+        transform: rotate(180deg);
+    }
+    #nova-relationship-add .nova-row-ico,
+    #nova-image-ref-add .nova-row-ico,
+    #nova-image-profile-create .nova-row-ico {
+        flex-basis: 44px;
+        color: var(--nova-accent);
+    }
+
+    /* Варианты выбора прямо на экране */
+    .nova-choice-source {
+        display: none !important;
+    }
+    .nova-row-stack {
+        flex-wrap: wrap;
+    }
+    .nova-row-stack .nova-choice {
+        flex: 0 0 100%;
+    }
+    .nova-row-stack:has(.nova-row-ico) .nova-choice {
+        flex-basis: calc(100% - 52px);
+        margin-left: 52px;
+    }
+    .nova-choice.seg {
+        display: flex;
+        flex-shrink: 0;
+        padding: 3px;
+        border-radius: 19px;
+        background: var(--nova-surface);
+    }
+    .nova-choice.seg button {
+        flex: 1;
+        height: 32px !important;
+        padding: 0 14px !important;
+        border: 0 !important;
+        border-radius: 16px !important;
+        background: transparent !important;
+        color: var(--nova-text-muted) !important;
+        font: 600 14px var(--nova-font) !important;
+        white-space: nowrap;
+        cursor: pointer !important;
+    }
+    .nova-choice.seg button:hover {
+        color: var(--nova-text) !important;
+    }
+    .nova-choice.seg button[aria-checked="true"] {
+        background: var(--nova-accent) !important;
+        color: #fff !important;
+    }
+    .nova-choice button:focus-visible {
+        outline: 2px solid var(--nova-accent) !important;
+        outline-offset: 2px;
+    }
+    .nova-h2-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-right: 8px;
+    }
+
+    /* Меню выбора: список открываем сами, системный выключен */
+    .nova-row select,
+    .nova-field select {
+        pointer-events: none;
+    }
+    .nova-row:has(select:not(.nova-choice-source)),
+    .nova-field:has(select) {
+        cursor: pointer !important;
+    }
+    .nova-row-btn {
+        cursor: pointer !important;
+    }
+    #nova-item-action-menu {
+        display: flex;
+        position: absolute;
+        inset: 0;
+        z-index: 9999;
+        justify-content: center;
+        align-items: flex-end;
+        padding: 20px;
+        box-sizing: border-box;
+        background: rgba(0, 0, 0, 0.5);
+    }
+    .nova-item-action-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        width: 100%;
+        max-width: 340px;
+        max-height: 75%;
+        padding: 12px;
+        overflow-y: auto;
+        box-sizing: border-box;
+        border: 1px solid var(--nova-dm-border, var(--nova-border));
+        border-radius: 16px;
+        background: var(--nova-dm-card, var(--nova-surface));
+    }
+    .nova-item-action-list button {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        gap: 12px;
+        width: 100% !important;
+        margin: 0 !important;
+        padding: 12px !important;
+        border: 0 !important;
+        border-radius: 10px !important;
+        background: transparent !important;
+        color: var(--nova-dm-card-text, var(--nova-text)) !important;
+        font: 400 15px/20px var(--nova-font) !important;
+        text-align: left;
+        overflow-wrap: anywhere;
+        cursor: pointer;
+    }
+    .nova-item-action-list button.danger {
+        color: var(--nova-danger) !important;
+    }
+    .nova-item-action-list button:hover {
+        background: var(--nova-surface-hover) !important;
+    }
+    .nova-item-action-list button i {
+        flex: 0 0 20px;
+        text-align: center;
+    }
+    .nova-item-action-list button .fa-check,
+    .nova-item-action-list button .fa-plus {
+        color: var(--nova-accent);
+    }
+    /* Меню у нажатого элемента */
+    #nova-item-action-menu.anchored {
+        background: transparent !important;
+        padding: 0 !important;
+    }
+    .anchored .nova-item-action-list {
+        position: absolute;
+        width: max-content !important;
+        padding: 6px !important;
+        border-radius: 14px !important;
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+    }
+    .anchored .nova-item-action-list button {
+        padding: 10px !important;
+        gap: 8px !important;
+    }
+    @media (min-width: 769px) {
+        #nova-item-action-menu {
+            align-items: center !important;
+        }
+    }
+
+    /* Память */
+    .nova-history-card {
+        margin: 0 16px 12px;
+        padding-left: 12px;
+        border-left: 3px solid var(--nova-marker-color);
+    }
+    .nova-history-head {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        color: var(--nova-text-muted);
+        font-size: 13px;
+    }
+    .nova-history-head span {
+        color: var(--nova-marker-color);
+        font-weight: 700;
+    }
+    .nova-history-jump-btn {
+        margin-left: auto !important;
+    }
+    .nova-history-save-btn {
+        margin-top: 8px !important;
+    }
+
+    /* Галерея */
+    #nova-gallery-bar {
+        display: flex;
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        align-items: center;
+        gap: 4px;
+        padding: 10px 10px 10px 16px;
+        background: var(--nova-bg);
+    }
+    #nova-gallery-count {
+        flex: 1;
+        margin-left: 8px;
+        color: var(--nova-text-muted);
+        font-size: 13px;
+    }
+    .nova-seg {
+        display: flex;
+        padding: 3px;
+        border-radius: 18px;
+        background: var(--nova-surface);
+    }
+    .nova-gallery-scope {
+        height: 30px !important;
+        margin: 0 !important;
+        padding: 0 16px !important;
+        border: 0 !important;
+        border-radius: 15px !important;
+        background: transparent !important;
+        color: var(--nova-text-muted) !important;
+        font: 600 13px var(--nova-font) !important;
+        cursor: pointer;
+    }
+    .nova-gallery-scope.active {
+        background: var(--nova-accent) !important;
+        color: #fff !important;
+    }
+
+    /* Отношения: список выбора без рамки */
+    .nova-rel-card {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 14px 16px 16px;
+        border-bottom: 1px solid var(--nova-border);
+    }
+    .nova-rel-head {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+    }
+    .nova-rel-head b {
+        font-size: 17px;
+    }
+    .nova-rel-head .nova-rel-menu {
+        margin: 0 -8px 0 -6px !important;
+    }
+    .nova-rel-bar {
+        height: 4px;
+        overflow: hidden;
+        border-radius: 2px;
+        background: var(--nova-surface-hover);
+    }
+    .nova-rel-bar > div {
+        height: 100%;
+    }
+    .nova-rel-reaction {
+        display: flex;
+        gap: 8px;
+        color: var(--nova-text-muted);
+        font-size: 14px;
+        line-height: 19px;
+    }
+    .nova-relationship-toggle-more {
+        color: var(--nova-accent);
+        font-size: 14px;
+        cursor: pointer;
+    }
+    .nova-link-btn {
+        height: 40px !important;
+        margin: 0 !important;
+        padding: 0 8px !important;
+        border: 0 !important;
+        background: transparent !important;
+        color: var(--nova-accent) !important;
+        font: 500 14px var(--nova-font) !important;
+        cursor: pointer;
+    }
+    .nova-link-btn:hover {
+        text-decoration: underline;
+    }
+    #nova-archive-btn {
+        margin-left: 8px !important;
+        color: var(--nova-text-muted) !important;
+    }
+    #nova-npc-add-btn {
+        font-size: 18px !important;
+    }
+    /* Разделы здесь держатся на заголовках, линии между ними не нужны */
+    #nova-view-chars .nova-section,
+    #nova-view-relationships .nova-section {
+        padding: 4px 0;
+        border-top: 0;
+    }
+
+    /* Кнопка «написать» в сообщениях */
+    #nova-panel-container:not([data-nova-tab="dms"]) #nova-dm-fabs {
+        display: none !important;
+    }
+    #nova-dm-fabs {
+        position: absolute !important;
+        right: 16px !important;
+        bottom: calc(100% + 12px) !important;
+        z-index: 31 !important;
+    }
+    #nova-new-dm-btn {
+        font-size: 20px !important;
+    }
+
+    /* Строки переписки */
+    .nova-dm-card:hover {
+        background: var(--nova-surface-hover);
+    }
+
+    /* Окно нового поста: карточка поверх ленты */
+    #nova-view-create-post {
+        align-items: center;
+        justify-content: center;
+        padding: 40px 16px !important;
+        box-sizing: border-box !important;
+        overflow: hidden !important;
+        background: rgba(0, 0, 0, 0.6) !important;
+        transition: none !important;
+    }
+    #nova-composer {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        max-width: 560px;
+        max-height: 100%;
+        overflow: hidden;
+        background: var(--nova-surface);
+        border: 1px solid var(--nova-border);
+        border-radius: 20px;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+        animation: nova-composer-in 0.18s ease-out;
+    }
+    @keyframes nova-composer-in {
+        from { opacity: 0; transform: translateY(12px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        #nova-composer { animation: none; }
+    }
+    #nova-composer button {
+        font-family: var(--nova-font) !important;
+        cursor: pointer;
+    }
+    #nova-composer button:focus-visible {
+        outline: 2px solid var(--nova-accent) !important;
+        outline-offset: 2px;
+    }
+    #nova-composer-head {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        gap: 4px;
+        padding: 12px 10px 4px 16px;
+    }
+    .nova-composer-clear {
+        height: 36px !important;
+        margin-left: auto !important;
+        padding: 0 12px !important;
+        border: 0 !important;
+        border-radius: 18px !important;
+        background: transparent !important;
+        color: var(--nova-text-muted) !important;
+        font-size: 14px !important;
+    }
+    .nova-composer-clear:hover {
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text) !important;
+    }
+    .nova-composer-clear[style*="none"] + .nova-composer-x {
+        margin-left: auto !important;
+    }
+    .nova-composer-x {
+        display: grid !important;
+        flex-shrink: 0;
+        place-items: center;
+        width: 36px !important;
+        height: 36px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 50% !important;
+        background: transparent !important;
+        color: var(--nova-text-muted) !important;
+        font-size: 16px !important;
+    }
+    .nova-composer-x:hover {
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text) !important;
+    }
+    #nova-create-post-body {
+        display: flex;
+        flex: 0 1 auto;
+        gap: 12px;
+        min-height: 0;
+        padding: 8px 16px 16px;
+        overflow-y: auto;
+    }
+    #nova-create-post-main {
+        flex: 1;
+        min-width: 0;
+    }
+    #nova-create-post-author {
+        display: flex;
+        gap: 6px;
+        align-items: baseline;
+        font-size: 15px;
+        line-height: 20px;
+    }
+    #nova-create-post-name,
+    #nova-create-post-handle {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    #nova-create-post-name {
+        color: var(--nova-text);
+        font-weight: 700;
+    }
+    #nova-create-post-handle {
+        color: var(--nova-text-muted);
+        font-size: 14px;
+    }
+    #nova-create-post-input {
+        display: block;
+        width: 100% !important;
+        min-height: 80px !important;
+        max-height: none !important;
+        margin: 0 !important;
+        padding: 4px 0 !important;
+        overflow: hidden !important;
+        box-sizing: border-box !important;
+        resize: none !important;
+        border: 0 !important;
+        outline: 0 !important;
+        box-shadow: none !important;
+        background: transparent !important;
+        color: var(--nova-text) !important;
+        font: 400 17px/24px var(--nova-font) !important;
+    }
+    #nova-create-post-input::placeholder,
+    .nova-composer-field::placeholder {
+        color: var(--nova-text-muted) !important;
+        opacity: 1;
+    }
+
+    #nova-view-create-post.has-attachments #nova-create-post-input {
+        min-height: 32px !important;
+    }
+
+    /* Вложения */
+    #nova-create-post-image-preview {
+        position: relative !important;
+        width: fit-content;
+        margin-top: 12px;
+    }
+    #nova-create-post-image-preview img {
+        display: block;
+        max-height: 300px !important;
+        border-radius: 14px !important;
+    }
+    #nova-create-post-image-preview .nova-image-remove {
+        position: absolute !important;
+        top: 8px !important;
+        right: 8px !important;
+        width: 32px !important;
+        height: 32px !important;
+    }
+    #nova-create-post-image-preview img {
+        cursor: zoom-in;
+        transition: opacity 0.15s;
+    }
+    #nova-create-post-image-preview.busy img {
+        opacity: 0.4;
+        cursor: default;
+    }
+    .nova-composer-photo-spinner {
+        position: absolute;
+        inset: 0;
+        width: 28px;
+        height: 28px;
+        margin: auto;
+        color: #fff;
+        font-size: 28px;
+        line-height: 1;
+    }
+    #nova-create-post-image-preview:not(.busy) .nova-composer-photo-spinner,
+    #nova-create-post-image-preview.busy [data-composer="photo-tools"] {
+        display: none !important;
+    }
+    [data-composer="photo-tools"] {
+        position: absolute;
+        right: 8px;
+        bottom: 8px;
+        gap: 6px;
+    }
+    [data-composer="photo-tools"] button {
+        display: grid;
+        place-items: center;
+        width: 32px !important;
+        height: 32px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 50% !important;
+        background: rgba(0, 0, 0, 0.7) !important;
+        color: #fff !important;
+        font-size: 14px !important;
+        line-height: 1 !important;
+    }
+    [data-composer="photo-tools"] button:hover {
+        background: rgba(0, 0, 0, 0.9) !important;
+    }
+    .nova-composer-block {
+        margin-top: 12px;
+        padding: 6px 12px 12px;
+        border: 1px solid var(--nova-border);
+        border-radius: 14px;
+    }
+    .nova-composer-block-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-right: -6px;
+        color: var(--nova-text);
+        font-size: 14px;
+        font-weight: 600;
+    }
+    .nova-composer-block-head > i {
+        color: var(--nova-accent);
+    }
+    .nova-composer-block-head .nova-composer-x {
+        margin-left: auto !important;
+    }
+    .nova-composer-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        margin-top: 8px;
+    }
+    .nova-composer-field {
+        display: block;
+        flex: 1;
+        width: 100% !important;
+        min-width: 0;
+        margin: 4px 0 0 !important;
+        padding: 10px 12px !important;
+        box-sizing: border-box !important;
+        resize: none !important;
+        border: 1px solid transparent !important;
+        border-radius: 10px !important;
+        outline: 0 !important;
+        box-shadow: none !important;
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text) !important;
+        font: 400 15px/20px var(--nova-font) !important;
+    }
+    .nova-composer-row .nova-composer-field {
+        margin: 0 !important;
+    }
+    .nova-composer-field:focus {
+        border-color: var(--nova-accent) !important;
+    }
+    .nova-composer-add,
+    .nova-composer-draw {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        height: 36px !important;
+        margin-top: 8px !important;
+        border: 0 !important;
+        border-radius: 18px !important;
+        font-size: 14px !important;
+        font-weight: 600 !important;
+    }
+    .nova-composer-add {
+        padding: 0 12px !important;
+        background: transparent !important;
+        color: var(--nova-accent) !important;
+    }
+    .nova-composer-add:hover {
+        background: var(--nova-surface-hover) !important;
+    }
+    .nova-composer-draw {
+        padding: 0 16px !important;
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text) !important;
+    }
+    .nova-composer-draw:disabled {
+        color: var(--nova-text-muted) !important;
+        opacity: 1 !important;
+        cursor: default !important;
+    }
+    /* !important: стили FontAwesome вне слоя и иначе возвращают кружок */
+    .nova-composer-draw:not(.busy) i {
+        display: none !important;
+    }
+
+    /* Нижняя панель */
+    #nova-create-post-toolbar {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        gap: 4px;
+        padding: 10px 12px;
+        border-top: 1px solid var(--nova-border);
+    }
+    .nova-composer-tool {
+        display: grid;
+        place-items: center;
+        width: 40px !important;
+        height: 40px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        border-radius: 12px !important;
+        background: transparent !important;
+        color: var(--nova-accent) !important;
+        font-size: 18px !important;
+    }
+    .nova-composer-tool:hover,
+    .nova-composer-tool.active {
+        background: color-mix(in srgb, var(--nova-accent) 16%, transparent) !important;
+    }
+    #nova-create-post-submit {
+        height: 38px !important;
+        margin-left: auto !important;
+        padding: 0 18px !important;
+        border: 0 !important;
+        border-radius: 19px !important;
+        background: var(--nova-accent) !important;
+        color: #fff !important;
+        font-size: 14px !important;
+        font-weight: 700 !important;
+    }
+    #nova-create-post-submit:hover {
+        background: var(--nova-accent-hover) !important;
+    }
+    #nova-create-post-submit:disabled {
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text-muted) !important;
+        opacity: 1 !important;
+        cursor: default !important;
+    }
+    /* Телефон: на весь экран, иконки прижаты к клавиатуре */
+    @media (max-width: 768px) {
+        #nova-view-create-post {
+            padding: max(0px, calc(var(--nova-kb-top, 0px) - var(--nova-safe-top))) 0 max(0px, calc(var(--nova-kb-bottom, 0px) - var(--nova-safe-bottom))) !important;
+            background: var(--nova-bg) !important;
+        }
+        #nova-composer {
+            flex: 1;
+            max-width: none;
+            min-height: 0;
+            border: 0;
+            border-radius: 0;
+            box-shadow: none;
+            background: var(--nova-bg);
+        }
+        #nova-composer-head {
+            gap: 8px;
+            padding: 8px 12px 8px 8px;
+        }
+        #nova-composer-head .nova-header-title {
+            display: none !important;
+        }
+        #nova-composer-head .nova-composer-x {
+            order: -1;
+            width: 44px !important;
+            height: 44px !important;
+            margin: 0 !important;
+            color: var(--nova-text) !important;
+            font-size: 20px !important;
+        }
+        .nova-composer-clear {
+            height: 44px !important;
+        }
+        .nova-composer-clear + .nova-composer-x + #nova-create-post-submit {
+            margin-left: 0 !important;
+        }
+        .nova-composer-clear[style*="none"] + .nova-composer-x + #nova-create-post-submit {
+            margin-left: auto !important;
+        }
+        #nova-create-post-body {
+            flex: 1;
+            padding: 8px 16px 16px;
+        }
+        #nova-create-post-input {
+            min-height: 32px !important;
+            font-size: 18px !important;
+        }
+        #nova-create-post-toolbar {
+            padding: 4px 8px;
+        }
+        .nova-composer-tool {
+            width: 44px !important;
+            height: 44px !important;
+            font-size: 20px !important;
+        }
+    }
+
+    /* Опрос в посте */
+    .nova-poll {
+        display: grid;
+        gap: 6px;
+        margin: 10px 0 4px;
+    }
+    .nova-poll-option {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 36px;
+        padding: 6px 12px;
+        box-sizing: border-box;
+        overflow: hidden;
+        border-radius: 10px;
+        background: var(--nova-surface);
+        color: var(--nova-text);
+        font-size: 14px;
+        line-height: 20px;
+    }
+    .nova-poll-fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        background: var(--nova-surface-hover);
+    }
+    .nova-poll-option.leader {
+        font-weight: 700;
+    }
+    .nova-poll-option.leader .nova-poll-fill {
+        background: color-mix(in srgb, var(--nova-accent) 35%, transparent);
+    }
+    .nova-poll-text,
+    .nova-poll-percent {
+        position: relative;
+    }
+    .nova-poll-text {
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+    .nova-poll-total {
+        color: var(--nova-text-muted);
+        font-size: 13px;
+    }
+}
+
+/* SMS в чате ролевой: вне слоёв, иначе стили таверны сильнее */
+#chat .mes_text .nova-sms {
+    display: flex;
+    flex-direction: column;
+    width: min(100%, 380px);
+    margin: 10px auto;
+    overflow: hidden;
+    border: 1px solid var(--nova-dm-border, rgba(128, 140, 152, 0.25));
+    border-radius: 16px;
+    background-color: rgba(128, 140, 152, 0.08);
+    color: var(--nova-dm-text, inherit);
+    text-indent: 0;
+    /* В служебных сообщениях Таверна центрирует и уменьшает текст */
+    font-size: var(--mainFontSize);
+    text-align: left;
+}
+#chat .mes_text .nova-sms.themed * {
+    text-shadow: none;
+}
+#chat .mes_text .nova-sms.themed .nova-sms-text * {
+    color: inherit;
+}
+#chat .mes_text .nova-sms button {
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+#chat .mes_text .nova-sms-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--nova-dm-border, rgba(128, 140, 152, 0.18)) !important;
+}
+#chat .mes_text .nova-sms-head:disabled {
+    cursor: default;
+}
+#chat .mes_text .nova-sms-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font-size: 0.93em;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+#chat .mes_text .nova-sms-head:not(:disabled)::after {
+    content: '\f054';
+    font-family: 'Font Awesome 6 Free';
+    font-size: 11px;
+    font-weight: 900;
+    opacity: 0.45;
+}
+#chat .mes_text .nova-sms-head:not(:disabled):hover {
+    background: rgba(128, 140, 152, 0.12);
+}
+#chat .mes_text .nova-sms-body {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 12px;
+}
+#chat .mes_text .nova-sms-name {
+    margin: 4px 4px 0;
+    font-size: 0.8em;
+    opacity: 0.6;
+}
+#chat .mes_text .nova-sms-text {
+    max-width: 85%;
+    padding: 7px 12px;
+    border-radius: 16px 16px 16px 4px;
+    background: var(--nova-dm-other-bubble, rgba(128, 140, 152, 0.25));
+    color: var(--nova-dm-other-text, inherit);
+    overflow-wrap: anywhere;
+}
+#chat .mes_text .nova-sms-text.mine {
+    align-self: flex-end;
+    border-radius: 16px 16px 4px 16px;
+    background: var(--nova-dm-user-bubble, #1d9bf0);
+    color: var(--nova-dm-user-text, #fff);
+    text-shadow: none;
+}
+#chat .mes_text .nova-sms-text.mine * {
+    color: inherit;
+}
+#chat .mes_text .nova-sms .nova-sms-reply {
+    margin: 0 12px 12px;
+    padding: 7px 14px;
+    border: 1px solid var(--nova-dm-border, rgba(128, 140, 152, 0.35));
+    border-radius: 999px;
+    font-size: 0.93em;
+    opacity: 0.7;
+}
+#chat .mes_text .nova-sms .nova-sms-reply:hover {
+    opacity: 1;
+}
+
+/* Кому вставить SMS: список над полем ввода таверны */
+#nova-sms-button {
+    order: 5;
+}
+#nova-sms-button.active {
+    color: #1d9bf0;
+    opacity: 1;
+}
+/* Нулевая высота: меню висит над чатом и не сдвигает его */
+.nova-sms-bar {
+    position: relative;
+    z-index: 40;
+    height: 0;
+    color: var(--SmartThemeBodyColor);
+    font-size: 14px;
+}
+.nova-sms-bar button {
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+}
+.nova-sms-list {
+    position: absolute;
+    bottom: 6px;
+    left: 0;
+    width: max-content;
+    min-width: 200px;
+    max-width: min(300px, 100%);
+    max-height: min(300px, 45vh);
+    padding: 6px 0;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 12px;
+    background: var(--SmartThemeBlurTintColor);
+    backdrop-filter: blur(var(--SmartThemeBlurStrength));
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    overflow: hidden auto;
+}
+.nova-sms-contact span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.nova-sms-contact {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 14px;
+    text-align: left;
+}
+.nova-sms-contact:hover {
+    background: rgba(128, 140, 152, 0.18);
+}
+.nova-sms-ava {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: #1d9bf0;
+    color: #fff;
+    font-weight: 700;
+    overflow: hidden;
+}
+/* Таверна красит <i> в сообщениях цветом курсива */
+.nova-sms-ava i,
+#chat .mes_text .nova-sms-ava i {
+    color: inherit;
+    font-size: 12px;
+}
+.nova-sms-ava img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+@layer nova-components {
+    .nova-folder-overlay .nova-header .nova-icon-btn {
+        color: var(--nova-text-muted) !important;
+    }
+    .nova-folder-overlay .nova-header .nova-icon-btn.active {
+        color: var(--nova-accent) !important;
+    }
+    .nova-folder-overlay .nova-header #nova-single-dm-delete-mode-btn.active {
+        color: var(--nova-danger) !important;
+    }
+    .nova-folder-overlay .nova-header .nova-icon-btn:has(.fa-arrow-left) {
+        color: var(--nova-text) !important;
+    }
+    .nova-npc-select,
+    .nova-new-group-checkbox {
+        flex: none;
+        width: 18px !important;
+        height: 18px !important;
+        margin: 0 !important;
+        cursor: pointer !important;
+    }
+    .nova-row > .nova-switch {
+        flex: none;
+        margin: 0 !important;
+    }
+    #nova-folder-bulk-bar {
+        align-items: center;
+        gap: 8px;
+        padding: 8px 8px 8px 16px;
+        border-bottom: 1px solid var(--nova-border);
+    }
+    #nova-folder-bulk-count {
+        margin-right: auto;
+        color: var(--nova-text-muted);
+        font-size: 14px;
+        white-space: nowrap;
+    }
+    #nova-folder-bulk-delete-btn {
+        color: var(--nova-danger) !important;
+    }
+    #nova-folder-restore-defaults-btn {
+        margin: 8px 16px !important;
+    }
+    #nova-create-npc-avatar-wrapper {
+        display: grid;
+        position: absolute;
+        bottom: -28px;
+        left: 16px;
+        place-items: center;
+        width: 76px;
+        height: 76px;
+        overflow: hidden;
+        border: 4px solid var(--nova-bg);
+        border-radius: 50%;
+        background: var(--nova-surface-hover);
+        cursor: pointer;
+    }
+    #nova-create-npc-avatar-preview,
+    #nova-create-npc-avatar-placeholder {
+        position: absolute;
+        inset: 0;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        font-size: 26px;
+        font-weight: 700;
+    }
+    #nova-create-npc-avatar-wrapper > i {
+        display: grid !important;
+        position: absolute;
+        bottom: 0;
+        place-items: center;
+        width: 100%;
+        height: 24px;
+        background: rgba(0, 0, 0, 0.5);
+        color: #fff;
+        font-size: 11px;
+    }
+    #nova-create-npc-banner-clear {
+        position: absolute;
+        top: 8px;
+        right: 8px;
+        width: 32px !important;
+        height: 32px !important;
+        border-radius: 50% !important;
+        background: rgba(0, 0, 0, 0.6) !important;
+        color: #fff !important;
+        cursor: pointer !important;
+    }
+    #nova-public-profile-avatar {
+        position: absolute;
+        top: -39px;
+        border: 3px solid var(--nova-bg);
+        border-radius: 50%;
+    }
+    .nova-form .nova-edit-actions .nova-text-danger {
+        align-self: center;
+    }
+    .nova-npc-look,
+    .nova-npc-look label {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+    .nova-npc-look {
+        justify-content: space-between;
+        min-height: 32px;
+        color: var(--nova-text-muted);
+        font-size: 14px;
+    }
+    .nova-npc-look input {
+        width: 32px !important;
+        height: 32px !important;
+        padding: 0 !important;
+        cursor: pointer !important;
+    }
+    .nova-dm-plus-item {
+        white-space: nowrap;
+    }
+}
+
+/* Уборка картинок: выбор, что удалить */
+@layer nova-components {
+    .nova-cleanup {
+        z-index: 9999 !important;
+        justify-content: center !important;
+        align-items: center !important;
+        padding: 20px !important;
+        box-sizing: border-box !important;
+        background: rgba(0, 0, 0, 0.6) !important;
+    }
+    .nova-cleanup-box {
+        display: flex !important;
+        flex-direction: column !important;
+        gap: 16px !important;
+        box-sizing: border-box !important;
+        width: 100% !important;
+        max-width: 440px !important;
+        max-height: 100% !important;
+        padding: 20px !important;
+        border: 1px solid var(--nova-border) !important;
+        border-radius: 16px !important;
+        background: var(--nova-surface) !important;
+    }
+    .nova-cleanup-head, .nova-cleanup-foot {
+        display: flex !important;
+        align-items: center !important;
+        gap: 12px !important;
+        flex: none !important;
+    }
+    .nova-cleanup-title {
+        flex: 1 !important;
+        font-size: 18px !important;
+        font-weight: 700 !important;
+        color: var(--nova-text) !important;
+    }
+    .nova-cleanup button {
+        margin: 0 !important;
+        border: 0 !important;
+        font-family: inherit !important;
+        cursor: pointer !important;
+    }
+    .nova-cleanup-all {
+        padding: 4px 0 !important;
+        background: none !important;
+        color: var(--nova-accent) !important;
+        font-size: 14px !important;
+    }
+    .nova-cleanup-grid {
+        display: grid !important;
+        grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)) !important;
+        gap: 8px !important;
+        min-height: 0 !important;
+        overflow-y: auto !important;
+    }
+    .nova-cleanup-tile {
+        position: relative !important;
+        aspect-ratio: 1 !important;
+        overflow: hidden !important;
+        border-radius: 12px !important;
+        background: var(--nova-surface-hover) !important;
+    }
+    .nova-cleanup-pick {
+        display: block !important;
+        width: 100% !important;
+        height: 100% !important;
+        padding: 0 !important;
+        background: none !important;
+    }
+    .nova-cleanup-pick img {
+        display: block !important;
+        width: 100% !important;
+        height: 100% !important;
+        object-fit: cover !important;
+        opacity: 0.45 !important;
+        transition: opacity 0.15s !important;
+    }
+    .nova-cleanup-tile.picked img {
+        opacity: 1 !important;
+    }
+    .nova-cleanup-mark {
+        position: absolute !important;
+        top: 8px !important;
+        left: 8px !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        box-sizing: border-box !important;
+        width: 24px !important;
+        height: 24px !important;
+        border: 2px solid #fff !important;
+        border-radius: 50% !important;
+        background: rgba(0, 0, 0, 0.4) !important;
+        color: transparent !important;
+        font-size: 12px !important;
+    }
+    .nova-cleanup-tile.picked .nova-cleanup-mark {
+        background: #f44336 !important;
+        color: #fff !important;
+    }
+    .nova-cleanup-date {
+        position: absolute !important;
+        inset: auto 0 0 !important;
+        padding: 14px 8px 6px !important;
+        background: linear-gradient(transparent, rgba(0, 0, 0, 0.75)) !important;
+        color: #fff !important;
+        font-size: 11px !important;
+        text-align: left !important;
+    }
+    .nova-cleanup-zoom {
+        position: absolute !important;
+        top: 4px !important;
+        right: 4px !important;
+        width: 32px !important;
+        height: 32px !important;
+        padding: 0 !important;
+        border-radius: 50% !important;
+        background: rgba(0, 0, 0, 0.5) !important;
+        color: #fff !important;
+        font-size: 13px !important;
+    }
+    .nova-cleanup-foot button {
+        flex: 1 !important;
+        padding: 10px 16px !important;
+        border-radius: 8px !important;
+        background: var(--nova-surface-hover) !important;
+        color: var(--nova-text) !important;
+        font-size: 14px !important;
+        font-weight: 700 !important;
+    }
+    .nova-cleanup-foot .nova-cleanup-ok {
+        background: #f44336 !important;
+        color: #fff !important;
+    }
+    .nova-cleanup-foot .nova-cleanup-ok:disabled {
+        opacity: 0.4 !important;
+        cursor: default !important;
     }
 }

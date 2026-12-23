@@ -38,6 +38,8 @@ const RP_LANGUAGES = {
             ago: age => `${age} назад`,
             replyFrom: label => `↳ ответ ${label}`,
             imageAttached: prompt => prompt ? `прикреплено изображение: ${prompt}` : 'прикреплено изображение',
+            pollAttached: list => `опрос: ${list}`,
+            musicAttached: (name, list) => name ? `плейлист «${name}»: ${list}` : `музыка: ${list}`,
             groupChat: (name, members) => `Групповая беседа «${name}»${members ? ` — участники: ${members}` : ''}:`,
             dmWith: label => `Переписка с ${label}:`,
             transcriptIntro: 'Ниже — дословная выгрузка из соцсети NOVA, а не пересказ.',
@@ -47,6 +49,8 @@ const RP_LANGUAGES = {
             dms: 'ЛИЧНЫЕ СООБЩЕНИЯ:',
             summaryLabel: 'События в соцсети',
             transcriptLabel: 'Переписка в соцсети',
+            smsInstruction: '[Когда персонаж по сюжету пишет кому-то в мессенджере, выводи каждое сообщение одной строкой: тег и сразу после него текст. Пример:\n[SMS Имя → {{user}}] Ты где?\n[SMS Имя → {{user}}] Я внизу.\nТег пиши ровно так, на каждое сообщение свой. Без кода, цитат, кавычек, звёздочек и линий вокруг. Только если переписка уместна. За {{user}} не пиши, уже отправленные сообщения не повторяй.]',
+            smsGroups: list => `[Групповые беседы в мессенджере, {{user}} состоит в каждой: ${list}. Туда пишут так: [SMS Имя участника → Название беседы] текст. Отвечать могут несколько участников, каждый от своего имени.]`,
             avatarAccepted: 'персонаж принял и уже сменил фото',
             avatarDeclined: 'персонаж отклонил',
             avatarPending: 'персонаж ещё не ответил',
@@ -88,6 +92,8 @@ const RP_LANGUAGES = {
             ago: age => `${age} ago`,
             replyFrom: label => `↳ reply from ${label}`,
             imageAttached: prompt => prompt ? `image attached: ${prompt}` : 'image attached',
+            pollAttached: list => `poll: ${list}`,
+            musicAttached: (name, list) => name ? `playlist "${name}": ${list}` : `music: ${list}`,
             groupChat: (name, members) => `Group chat "${name}"${members ? ` — members: ${members}` : ''}:`,
             dmWith: label => `Private chat with ${label}:`,
             transcriptIntro: 'Below is a verbatim export from the NOVA social feed, not a summary.',
@@ -97,6 +103,8 @@ const RP_LANGUAGES = {
             dms: 'PRIVATE MESSAGES:',
             summaryLabel: 'Social media events',
             transcriptLabel: 'Social media transcript',
+            smsInstruction: '[When a character texts someone in the story, put each message on one line: the tag, then the text right after it. Example:\n[SMS Name → {{user}}] Where are you?\n[SMS Name → {{user}}] I am downstairs.\nWrite the tag exactly like this, one per message. No code formatting, blockquotes, quotation marks, asterisks or divider lines around it. Only when texting fits the scene. Never text on behalf of {{user}} and never repeat messages already sent.]',
+            smsGroups: list => `[Group chats in the messenger, {{user}} is in each of them: ${list}. To post there: [SMS Member name → Group name] text. Several members may reply, each under their own name.]`,
             avatarAccepted: 'the character accepted and already changed their photo',
             avatarDeclined: 'the character declined',
             avatarPending: 'the character has not answered yet',
@@ -154,7 +162,7 @@ export const NovaPrompts = {
      *   если модель не укажет свой в поле "style" тега
      * @param {boolean} opts.withReferences — приложен ли референс внешности
      */
-    imageInstructionBlock({ maxImages = 0, target = 'feed', allowedHandles = '', protocol = '', style = '', withReferences = false } = {}) {
+    imageInstructionBlock({ maxImages = 0, target = 'feed', allowedHandles = '', protocol = '', style = '', withReferences = false, referenceNames = '' } = {}) {
         if (!maxImages || maxImages < 1) return '';
         const L = rp();
 
@@ -166,7 +174,8 @@ export const NovaPrompts = {
         // пользователь не может знать заранее, доедет ли референс до генератора,
         // а от этого зависит, описывать внешность словами или нет
         const appearance = withReferences
-            ? `- A REFERENCE PHOTO of the character goes with the request. Do NOT describe hair colour, eye colour, skin tone, face shape or body build — they are copied from the reference, and words only fight it.`
+            ? `- A REFERENCE PHOTO of the character goes with the request. Do NOT describe hair colour, eye colour, skin tone, face shape or body build — they are copied from the reference, and words only fight it.${referenceNames ? `
+- Reference photos exist for: ${referenceNames}. When one of them is in the shot, the prompt MUST call them by exactly that name — the reference is found by it. Anyone else in the shot is described in words.` : ''}`
             : `- No reference photo is attached, so appearance has to be described in words, or the same character comes out as a different person every time.`;
 
         return `
@@ -233,35 +242,71 @@ ${packsList}
      * @param {string} opts.trackedHandles — через запятую, кого отслеживаем
      * @param {string} opts.newHandles — подмножество trackedHandles без единой
      *   записи ещё — для них отдельно просим стартовую оценку по контексту РП
+     * @param {string} opts.currentState — построчно «@ник: 72/100, «статус»», задаёт тон
      * @param {string} opts.userHandle — хэндл пользователя, к которому меняется симпатия
      * @param {'feed'|'dm'|'feed-reaction'} opts.target — где именно это разворачивается.
      *   'feed-reaction' — не обычное обновление ленты, а батч, целиком состоящий
      *   из реакций на ОДИН конкретный пост юзера (создание поста, перегенерация) —
      *   тут строгая избирательность 'feed' не нужна, это и так сплошь реакции.
      */
-    relationshipInstructionBlock({ trackedHandles = '', newHandles = '', userHandle = '@user', target = 'feed', recentReactions = '' } = {}) {
+    relationshipInstructionBlock({ trackedHandles = '', newHandles = '', userHandle = '@user', target = 'feed', recentReactions = '', currentState = '' } = {}) {
         if (!trackedHandles) return '';
         const L = rp();
         const relevance = target === 'dm'
-            ? `This is a private DM, so almost every message from a tracked account here already counts as a reaction to ${userHandle} — the tag should usually be present (even with "affinity_delta":0) rather than skipped. Only skip it for something that isn't really a reaction at all, like a lone sticker or a system-style notice.`
+            ? `This is a private DM to ${userHandle}: put the tag on ONE message of the reply per tracked account, the one that carries the feeling. Skip it only for a lone sticker or a system-style notice.`
             : target === 'feed-reaction'
-            ? `Every post in this batch is a reaction to ONE specific thing ${userHandle} just posted — this is not a normal feed refresh full of unrelated chatter, it IS the reactions. The tag should usually be present here too (even with "affinity_delta":0) rather than skipped.`
-            : `SKIP the tag ENTIRELY when the object has nothing to do with ${userHandle} — banter with someone else, an unrelated feed post, small talk in a group chat that doesn't touch them. Most objects, even from tracked accounts, will NOT carry this tag. Putting it on everything is wrong and exactly what NOT to do.`;
+            ? `Everything in this batch reacts to what ${userHandle} just wrote, so a tracked account's direct answer should normally carry the tag — once per account.`
+            : `SKIP the tag ENTIRELY when the object has nothing to do with ${userHandle} — banter with someone else, an unrelated post. Most objects, even from tracked accounts, will NOT carry it.`;
         return `
 
-RELATIONSHIP TRACKING (only for these accounts, and only when it genuinely applies): ${trackedHandles}
-When an object above is written BY one of these accounts AND it is a direct reaction to ${userHandle} — a reply to something ${userHandle} said or did, a DM to them, a post clearly about them — add a hidden tag at the very END of that object's own "text" (same rule as the photo tag: removed before the post is shown, never mentioned in the visible text itself):
-<span data-nova-relationship='{\\"affinity_delta\\":0,\\"status\\":\\"\\",\\"reaction\\":\\"[ONE SHORT SENTENCE, ${L.NAME}]\\"}'></span>
-- This tag lives INSIDE a JSON string value (the object's own "text" field) — every double quote inside it MUST be backslash-escaped (\\") exactly like the example above, or the whole response becomes invalid JSON and gets thrown away entirely.
+RELATIONSHIPS WITH ${userHandle} (only these accounts): ${trackedHandles}${currentState ? `
+Where things stand now (0 = hatred, 50 = neutral, 100 = as close as it gets):
+${currentState}
+- Let this set the tone of what they write: warmth or coldness, how much they share, how easily they forgive. Show it through behaviour, never by announcing feelings.
+- It is a backdrop, not a topic. Their character stays the same at any number: a reserved person who loves someone is still reserved.
+- NEVER mention numbers, percentages or the tracking in visible text.` : ''}
+
+When an object is written BY one of these accounts AND is a direct reaction to ${userHandle}, add a hidden tag at the very END of that object's own "text" (it is removed before the text is shown):
+<span data-nova-relationship='{\\"affinity_delta\\":0,\\"status\\":\\"\\",\\"reaction\\":\\"\\"}'></span>
+- The tag lives INSIDE a JSON string: every double quote in it MUST be backslash-escaped (\\") exactly as above, or the whole response is thrown away.
 - ${relevance}
-- "affinity_delta": a NUMBER from -10 to 10, with up to ONE decimal place (0.5, -1.5, 3, -7 are all valid), how THIS exchange shifted their feelings toward ${userHandle}. 0 is a completely normal, common answer — most small talk, routine replies, or reactions that are worth a line but don't actually move the needle should get 0. Do NOT invent movement just to have a non-zero number. Use a fractional value (±0.5, ±1.5) for something that barely registers but isn't quite nothing — a small wave of your existing whole-number scale, not a separate category. Keep real whole-number swings small (±1 to ±3) too; reserve ±7 to ±10 for a genuinely major moment (betrayal, huge favor, confession).
-- "status": OPTIONAL, one short phrase in ${L.NAME} capturing the relationship right now — not just HOW STRONG it is, but what KIND it actually is. Romance, rivalry, family-like bonds, mentorship — whatever the story has actually built, not only degrees of friendship (e.g. ${L.statusExamples}). Fill it in only when it's worth being more specific than the raw number; otherwise leave it "". Unlike "reaction" below, this is a stable label for what they ARE to each other — it should persist across many exchanges, not get rewritten on every single tag. Feel free to colour the label with the actual TONE of the dynamic instead of leaving it a flat, one-word category that never changes — ${L.statusToneExamples} are all fair game when that's genuinely how it plays out.
-- "reaction": ONE short sentence in ${L.NAME}, in the character's own voice — how they feel about ${userHandle} right now, not a summary of the scene. Can be funny, petty, warm, sarcastic — whatever actually fits the character.${recentReactions ? `
-- Their latest "reaction" lines, newest first. The new one is about THIS exact moment and worded differently — a different opening, different words, never a rephrase of these:
+- "affinity_delta": from -10 to 10, one decimal allowed — how much THIS exchange moved them. 0 is the normal answer for small talk. Usual shifts are 0.5 to 3; 7 to 10 only for a betrayal, a confession, a huge favour. The same kindness or the same quarrel again moves them less than the first time.
+- "status": what they ARE to each other, one short phrase in ${L.NAME}, e.g. ${L.statusExamples}. It may carry the tone: ${L.statusToneExamples}. Leave "" while the current status still fits; send a new one only when the relationship itself has changed.
+- "reaction": the private thought ${userHandle} would never be told, one short sentence in ${L.NAME}, in the character's own voice. Hook it to ONE concrete detail of this exchange — a word, an object, a gesture, a thing left unsaid. It must make no sense attached to any other message. General lines about caring, worrying, being annoyed or finding them cute are useless. Nothing new to think? Leave "" — silence is better than a variation.${recentReactions ? `
+- Already written, newest first. Do not reuse their thought, their opening or their sentence pattern:
 ${recentReactions}` : ''}${newHandles ? `
 
-FIRST-TIME CALIBRATION for these accounts specifically (no relationship data recorded for them yet): ${newHandles}
-On THEIR first tagged reaction, don't treat them as if meeting ${userHandle} for the first time — look at everything already established between them and ${userHandle} in this roleplay so far (history, how they already talk to each other, any existing dynamic) and add one more field to the tag: "affinity_estimate", an absolute integer 0-100 for where things realistically stand RIGHT NOW (50 = neutral strangers, 80+ = established friends or more, 20 or below = real hostility). This is a one-time starting point, not a delta — do this only the first time each of these accounts gets tagged, never again after.` : ''}`;
+FIRST TIME for: ${newHandles}
+Nothing is recorded for them yet, but they are not strangers: judge by everything the roleplay shows between them and ${userHandle}. In their first tag fill in "reaction" and add "affinity_estimate": an integer 0-100 for where things stand RIGHT NOW (50 = neutral strangers, 80+ = close, 20 or below = hostile). Only once per account.` : ''}`;
+    },
+
+    /**
+     * Последнее, что модель читает перед ответом: что уже сказано и какие обороты заезжены.
+     * Стоит в самом конце промпта — правило в середине длинного текста она теряет.
+     * @param {'feed'|'feed-reaction'|'dm'|'group'} opts.target
+     * @param {string} opts.wornPhrases «@ник: "фраза" ×3» построчно, см. lib/repeats.js
+     * @param {string} opts.saidLines недавние реплики, свежие последними
+     */
+    freshnessBlock({ target = 'feed', wornPhrases = '', saidLines = '' } = {}) {
+        const isFeed = target === 'feed' || target === 'feed-reaction';
+        const rules = isFeed
+            ? `- Two accounts must not make the same point. Before each reply ask what it ADDS: a fact, a disagreement, a personal story, a joke on a detail, a question, a change of subject. Agreeing or cheering in other words adds nothing.
+- An account does not have one button. The fan is not always screaming, the know-it-all is not always correcting, the troll is not always trolling: let them be tired, wrong, curious, off-topic.
+- Do not send the same few accounts under every post. Fill long threads with people answering each other, not with a line of separate one-liners to the author.`
+            : `- First answer the specific thing in ${target === 'group' ? 'the latest messages' : "the user's LATEST message"}.
+- Then make a move the last messages did NOT make. If they cared or gave orders — now joke, admit something, disagree, tell what just happened, or simply answer in two words.
+- A subject that went two rounds without anything new is over. Drop it until the user brings it back.
+- Change the opening, the length and the number of messages. Not every message ends with a question or an instruction.`;
+        return `
+
+NO LOOPS — the last check before you write:${saidLines ? `
+Already said (newest last):
+${saidLines}
+The same thought, worry, joke, compliment or advice in different words IS a repeat.` : ''}${wornPhrases ? `
+Worn-out wording, counted in recent texts:
+${wornPhrases}
+Do not use these phrases this time, even if the profile calls them a habit. Show the same personality differently: through what this person notices, brings up or keeps quiet about.` : ''}
+${rules}`;
     },
 
     /**
@@ -387,8 +432,17 @@ Two things are required of you:
      * @param {string|null} userPostText — if user posted a text, otherwise null
      * @param {string} imageInstruction — блок про фото, см. imageInstructionBlock()
      */
-    generateFeed(profilesInfo, chatContext, userPostText = null, userHandle = '@user', recentDMsContext = '', recentPostsContext = '', hasUserImage = false, imageInstruction = '') {
+    generateFeed(profilesInfo, chatContext, userPostText = null, userHandle = '@user', recentDMsContext = '', recentPostsContext = '', hasUserImage = false, imageInstruction = '', { music = null, poll = null } = {}) {
         const L = rp();
+        const musicNote = music
+            ? `\nThe user attached MUSIC to this post: ${music.playlistName ? `playlist ${JSON.stringify(music.playlistName)} — ` : ''}${JSON.stringify(music.tracks)}. It is already shown under the post as a playable card. Have some replies react to these actual songs or artists. Do NOT list the tracks in the user's "text" and do NOT attach a music tag of your own for these same tracks.`
+            : '';
+        const pollNote = poll
+            ? `\nThe user attached a POLL to this post, the post text is its question. Options, in order: ${JSON.stringify(poll.options.map(o => o.text))}. The characters and their followers vote in it. In the replies several characters say or hint which option they picked, each true to their own personality, and argue about it. Do NOT list the options in the user's "text".`
+            : '';
+        const pollField = poll
+            ? `, "poll_votes": [EXACTLY ${poll.options.length} integers — votes for each option, same order; a believable uneven split consistent with what the replies say]`
+            : '';
         const imageNote = hasUserImage
             ? `\nThe user attached an IMAGE to this post — it is included in this request. React to what is ACTUALLY visible in it: reply to the picture, not to a generic idea of one. Do not describe the image back; respond to it the way people reply to a photo online.`
             : '';
@@ -401,9 +455,9 @@ Two things are required of you:
             ? `, "image_caption": "one SHORT sentence in ${L.NAME} describing what is actually in the photo — for the user's own reference, not shown to characters"`
             : '';
 
-        const actionSection = userPostText || hasUserImage
-            ? `ACTION: The user just posted: "${userPostText || '(image only, no text)'}".${imageNote}
-EXCEPTION TO THE RULE: You MUST output the User's post as the FIRST item in the "posts" array exactly like this: {"author_handle": "${userHandle}", "text": "${userPostText || ''}"${captionField}}. Then, generate an active thread of REPLIES to this first post from other characters. After that, generate the rest of the feed as usual.`
+        const actionSection = userPostText || hasUserImage || music || poll
+            ? `ACTION: The user just posted: "${userPostText || (hasUserImage ? '(image only, no text)' : '(no text)')}".${imageNote}${musicNote}${pollNote}
+EXCEPTION TO THE RULE: You MUST output the User's post as the FIRST item in the "posts" array exactly like this: {"author_handle": "${userHandle}", "text": "${userPostText || ''}"${captionField}${pollField}}. Then, generate an active thread of REPLIES to this first post from other characters. After that, generate the rest of the feed as usual.`
             : `ACTION: Generate a fresh feed. Time has passed since the last batch — the world moved on WITHOUT waiting for the user.`;
 
         return `You are the core engine of the "NOVA" social media simulation (similar to X/Twitter) inside a Roleplay universe.
@@ -438,10 +492,10 @@ HARD CONSISTENCY RULES — breaking any of these is a FAILURE:
 - If you are unsure where a chat character is, keep their post vague and mundane rather than inventing a location.
 
 NEVER REPEAT YOURSELF (but never let this reduce the amount you write):
-- The feed below shows what has ALREADY been posted. Do not restate any of it in new words.
-- If a topic already appeared, advance it to a NEW stage — consequence, resolution, someone else's take.
-- Vary the openings. Do not start multiple posts with the same word or construction.
-- If you struggle to find a new angle, invent a NEW mundane event in that character's day. There is always something new. Writing fewer posts is NOT an acceptable way to avoid repeating.
+- The feed below shows what has ALREADY been posted. Restating it in new words is a repeat too.
+- A topic that already appeared may return only at a NEW stage: a consequence, a resolution, a turn nobody expected.
+- One scene from the RP feeds ONE post, two at most. The rest of the batch is about something else.
+- If you struggle for an angle, invent a NEW mundane event in that person's day. Writing fewer posts is NOT a way to avoid repeating.
 
 CURRENT RP CONTEXT (This dictates the themes of the posts — READ CAREFULLY):
 ${chatContext}
@@ -456,7 +510,7 @@ This one account belongs to the human player — the person reading this feed.
 - Everyone else reacts TO ${userHandle}; ${userHandle} never speaks here on their own.
 - If you catch yourself about to write a line for ${userHandle}, give it to a different character instead.
 
-${recentPostsContext ? `ALREADY POSTED — DO NOT REPEAT ANY OF THIS (newest first):\n${recentPostsContext}\n\n-> Every theme, joke and turn of phrase above is used up. Bring topics that are NOT in this list.` : ''}
+${recentPostsContext ? `ALREADY POSTED — DO NOT REPEAT ANY OF THIS (newest first):\n${recentPostsContext}\n\n-> Every theme and joke above is used up. Bring topics that are NOT in this list.` : ''}
 
 ${actionSection}
 
@@ -696,9 +750,9 @@ CRITICAL RULES:
 3. DO NOT roleplay actions (like *smiles* or *looks away*) unless it's formatted as casual text actions. DO NOT write inner thoughts.
 4. Keep it conversational, short, and natural. Use slang, typos, or emojis if it fits your character.
 5. You can write ONE or MULTIPLE messages at once, depending on how your character texts (e.g. some send one long text, others spam short texts).
-6. IMPORTANT: Pay attention to the CURRENT CONTEXT. Your character should react to recent roleplay events, bring them up, or ask the user (the person you're texting) about them. The user is a full participant in this story, not a passive reader.
-7. YOU HAVE YOUR OWN LIFE. The RP is not all you think about. Bring up your own day unprompted — work, chores, something you saw, something that annoyed you. Sometimes you are the one starting a topic, not just answering.
-8. DO NOT repeat what you already said earlier in this thread, and do not re-ask a question that was already answered. Read the history and move the conversation FORWARD. Don't get stuck on one thing: if you already told them something (go to sleep, eat, take care of yourself) and they didn't listen, let it go or come back to it later in a new way — not message after message. Vary pet names, catchphrases and jokes too.
+6. You know what is going on in the CURRENT CONTEXT and never contradict it. Bring an event up when it is fresh or the talk leads there, not in every reply. The user is a full participant in this story, not a passive reader.
+7. YOU HAVE YOUR OWN LIFE. The RP is not all you think about: work, chores, something you saw, something that annoyed you. Sometimes you start a topic instead of answering one.
+8. Read the history and move the conversation FORWARD. Do not re-ask what was already answered. If they did not listen to your advice, let it go.
 9. You are a person with a schedule: you can be busy, distracted, tired, or in the middle of something.${imageRule}
 
 Based on the history and the character's personality, write their NEXT response(s).
@@ -714,6 +768,13 @@ OPTIONAL: instead of a plain string, a message may be an object { "text": "...",
 CURRENCY: use the money people ACTUALLY use where this story takes place — euro in Germany or France, rouble in Russia, yen in Japan, yuan in China, pound in Britain, dollar in the US. Work it out from the RP context: the city, the country, the prices already mentioned. If the conversation has already named a currency, keep it. NEVER fall back to dollars just because they are common — a character in Berlin sending dollars is a mistake.
 Use a transfer ONLY when the conversation genuinely calls for it, never at random. With a transfer, "text" may be empty.
 NO MARKDOWN, NO OTHER TEXT, JUST VALID JSON.${imageInstruction}`;
+    },
+
+    /** Как ролевой модели писать SMS. @param {Array<{name: string, members: string[]}>} groups */
+    smsInstruction(groups = []) {
+        const { smsInstruction, smsGroups } = rp().chat;
+        const list = groups.map(g => `"${g.name}" (${g.members.join(', ')})`).join('; ');
+        return list ? `${smsInstruction}\n${smsGroups(list)}` : smsInstruction;
     },
 
     /**
@@ -759,7 +820,7 @@ CRITICAL RULES:
 4. You can act as ONE OR MORE of the participants. Decide who would logically reply right now based on the conversation.
 5. If multiple characters are arguing or talking, you can return multiple messages from different characters in sequence.
 6. Provide the EXACT handle of the sender for each message.
-7. Don't get stuck on one thing: if someone already said something (go to sleep, eat, calm down) and the user didn't listen, let it go or come back to it later in a new way — not message after message. Vary pet names, catchphrases and running jokes too.
+7. Move the conversation FORWARD. If someone already gave advice and the user did not listen, let it go.
 
 Based on the history and personalities, write the next message(s) in the group chat.
 
