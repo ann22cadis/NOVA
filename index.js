@@ -2,7 +2,7 @@ import { generateRaw } from '../../../../script.js';
 import { groupUnusedImages, pickImagesToDelete } from './lib/image-cleanup.js';
 import { NovaPrompts } from './prompts.js';
 import { Popup, POPUP_RESULT } from '../../../popup.js';
-import { saveBase64AsFile } from '../../../utils.js';
+import { copyText, saveBase64AsFile } from '../../../utils.js';
 import { NAISTERA_URL, fetchNaisteraModels, NOVA_REF_INSTRUCTION, NOVA_MAX_REFERENCES, NOVA_ASPECT_RATIOS, aspectToOpenAISize, providerImageToDataUrl, imageApiErrorText, imageReferenceLimit, generateNovaImage as generateNovaImageCore } from './lib/image-gen.js';
 import { IMAGE_SOURCES, getImageSource, matchImageExtension, readSourceProfile, readSourceStyle, resolveImageSource, listSourceReferences, pickSourceReferences } from './lib/image-sources.js';
 import { reasoningCaveat, DEFAULT_THINKING_BUDGET, extractTextFromResponse, buildConnectionOverrides, normalizeReasoningEffort, buildReasoningPayload, buildMessages, expandMacros } from './lib/model-connection.js';
@@ -11,18 +11,22 @@ import { escapeRegex, stripReasoningBlocks as stripReasoningBlocksCore, parseJSO
 import { escapeHtml, cleanLabel, cleanFreeText, cleanHandle, safeColor, letterStyle, cssImageUrl, safeCount, isLocalImagePath, pickModelItemFields, formatPostText as formatPostTextCore, normHandle } from './lib/sanitize.js';
 import { collectUnsyncedEvents as collectUnsyncedEventsCore, describeEvents as describeEventsCore, markLatestAsSynced, contextMarkerRegex as contextMarkerRegexCore, describeDMMessage as describeDMMessageCore } from './lib/events.js';
 import { extractImageTag, extractSpanTagJson, parseTagJson, extractRelationshipTag, extractMusicTag, extractAvatarDecisionTag } from './lib/model-tags.js';
+import { REACTIONS, EMOJI_STYLES, emojiStyle, quickReaction, renderEmoji, setReaction, ownReaction, applyModelReactions, renderReactions, renderVoice, resetOwnMessage, countUnanswered, textToRestore } from './lib/dm-extras.js';
+import { wireVoices, wireDoubleTap, openMessageMenu } from './lib/dm-extras-view.js';
 import { NOVA_IMAGE_DEFAULTS, NAISTERA_MODELS, IMAGE_MODEL_HINTS, fillImageSettings } from './lib/image-defaults.js';
-import { NOVA_UI_DICT, normalizeWs, translateUi } from './lib/ui-dict.js';
+import { NOVA_UI_DICT, normalizeWs, translateUi, translateError } from './lib/ui-dict.js';
 import { DEFAULT_NPCS_SEED as DEFAULT_NPCS_SEED_DATA, buildDefaultNpc as buildDefaultNpcCore, syncDefaultNpcsLanguage as syncDefaultNpcsLanguageCore } from './lib/default-npcs.js';
 import { createDMThemes, NOVA_DM_THEME_VAR_KEYS, pickDMTheme } from './lib/dm-themes.js';
 import { pickReferences, normalizeReference, tokenizeForMatch, keywordMatches, parseRelativeTime, RELATIVE_TIME_UNITS_RU, RELATIVE_TIME_UNITS_EN, formatRelativeTime as formatRelativeTimeCore, pluralForms, splitMultiSpeakerText, stripInlineSenderPrefix, resolveTransferCurrency as resolveTransferCurrencyCore, formatMoney as formatMoneyCore } from './lib/text-utils.js';
-import { applyProfilesToFeed, syncProfileInFeed, sanitizeStoredNpc, migrateFolderChatIds, pushFeedBackup, buildProfileLookup as buildProfileLookupFrom, matchProfileFor, slimForStorage, findSiblingFeeds } from './lib/storage.js';
+import { applyProfilesToFeed, syncProfileInFeed, sanitizeStoredNpc, migrateFolderChatIds, pushFeedBackup, buildProfileLookup as buildProfileLookupFrom, matchProfileFor, slimForStorage, findSiblingFeeds, settleImage, settleImages, chatIdFromFile, moveChatData, dropChatData, FEED_BACKUPS_MAX } from './lib/storage.js';
 import { revertRelationshipEntry, parseRelationshipData, applyRelationshipUpdate, ensureRelationshipSettings, ensureRelationshipRecord, createRelationshipBuckets, bucketForAffinity, formatAffinity, isNearDuplicateReaction, renameRelationship } from './lib/relationships.js';
 import { describeWornPhrases, flattenPosts } from './lib/repeats.js';
-import { buildActiveProfiles } from './lib/profiles.js';
+import { buildActiveProfiles, findNpcByHandle, findQuietAcquaintances } from './lib/profiles.js';
 import { normalizeMusicShare, addRecentTracks, clampImageBudget, isPhotoAllowedFor, matchDMCommands, countRepliesDeep, promptProfileLine, describeApiError as describeApiErrorCore, mapRepliesRecursive as mapRepliesCore, formatMoodTubeTime, splitCssDeclarations, resolveAuthorProfile as resolveAuthorProfileFrom } from './lib/misc.js';
 import { createComposer } from './lib/composer.js';
 import { applyPollVotes, createPoll, describePostExtras } from './lib/post-extras.js';
+import { STORY_ASPECT, applyStoryViews, buildStories, describeStory, dropExpired, groupStories, isReaction, isStoryAlive, newStoryId, repostRef, storyRef } from './lib/stories.js';
+import { createStoriesView, renderStoryQuote } from './lib/stories-view.js';
 import { createMarkup, renderContextMarkers as renderContextMarkersCore } from './lib/markup.js';
 import { ensureStickerSettings, stickerNameFromFile as stickerNameFromFileCore, normStickerName, stickerSnapshot, usableStickerPacks, findStickerByName, stickerSrc } from './lib/stickers.js';
 import { createChatBridge, DEFAULT_SMS_DEPTH } from './lib/chat-bridge.js';
@@ -51,6 +55,8 @@ import * as tavernExtensions from '../../../extensions.js';
 
     let feedPosts = [];
     let dmThreads = [];
+    // Сторис — свои и чужие, правила в lib/stories.js
+    let stories = [];
     // Удалённое в личке, но оставшееся в тексте чата: не показываем снова
     let smsHidden = [];
     // Какому чату реально принадлежит то, что сейчас в feedPosts/dmThreads — не
@@ -76,7 +82,7 @@ import * as tavernExtensions from '../../../extensions.js';
     // ОДНОГО открытого поста, а не глобально
     let replySelectMode = false;
     let selectedReplyKeys = new Set();
-    let currentSinglePostIndex = null;
+    let currentSinglePost = null;
 
     let novaSummarySize = 'short';
     
@@ -388,23 +394,84 @@ import * as tavernExtensions from '../../../extensions.js';
         pushFeedBackup(list, entry);
     }
 
-    function loadFeed() {
+    // Чаты, из которых вышли посреди генерации: их объекты живут здесь, пока ответ
+    // и картинки не лягут на место, — в настройках лежат только копии
+    const parkedFeeds = new Map();
+    const feedHolds = new Set();
+
+    /** Держит ленту открытого чата, пока идёт запрос: результат попадёт в неё, даже если чат сменят. */
+    function holdFeed() {
+        const hold = { chatId: loadedFeedChatId };
+        feedHolds.add(hold);
+        const isOpen = () => loadedFeedChatId === hold.chatId;
+        const save = () => {
+            if (isOpen()) return saveFeed();
+            const parked = parkedFeeds.get(hold.chatId);
+            if (!parked) return;
+            writeFeed(hold.chatId, parked);
+            SillyTavern.getContext().saveSettingsDebounced();
+        };
+        return {
+            get chatId() { return hold.chatId; },
+            get posts() { return isOpen() ? feedPosts : parkedFeeds.get(hold.chatId)?.feedPosts || []; },
+            isOpen, save,
+            release: () => {
+                if (!feedHolds.delete(hold) || isOpen()) return;
+                save();
+                if (![...feedHolds].some(h => h.chatId === hold.chatId)) parkedFeeds.delete(hold.chatId);
+            },
+        };
+    }
+
+    /** Открытые пост и переписка принадлежали прежнему чату — закрываем их вместе с режимами выбора. */
+    function closeDetailViews() {
+        $('#nova-view-single-dm, #nova-view-single-post, #nova-view-new-dm-overlay, #nova-view-public-profile').removeClass('active');
+        $('#nova-item-action-menu').remove();
+        clearDMThemeVars();
+        clearPendingImage('dm');
+        openDMMessages = null;
+        currentSinglePost = null;
+        feedSelectMode = false;
+        selectedFeedPosts.clear();
+        replySelectMode = false;
+        selectedReplyKeys.clear();
+    }
+
+    /** @param {boolean} [opts.reload] данные чата поменяли в настройках — перечитать, хотя чат тот же */
+    function loadFeed({ reload = false } = {}) {
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
+        const switched = !stContext || loadedFeedChatId !== getCurrentChatId();
+        if (!switched && !reload) {
+            // Тот же чат: в памяти свежее, чем в настройках, и в эти объекты ещё может идти запись
+            backupChatFeedIfNeeded(loadedFeedChatId, stContext.extensionSettings?.NOVA?.chatFeeds?.[loadedFeedChatId]);
+            applyLatestProfileInfoToPosts();
+            return;
+        }
+        if (switched && [...feedHolds].some(h => h.chatId === loadedFeedChatId)) {
+            parkedFeeds.set(loadedFeedChatId, { feedPosts, dmThreads, stories, smsHidden, rpClock });
+        }
+        closeDetailViews();
         if (stContext) {
             const chatId = getCurrentChatId();
-            const entry = stContext.extensionSettings?.NOVA?.chatFeeds?.[chatId];
-            backupChatFeedIfNeeded(chatId, entry);
+            const stored = stContext.extensionSettings?.NOVA?.chatFeeds?.[chatId];
+            const parked = parkedFeeds.get(chatId);
+            parkedFeeds.delete(chatId);
+            backupChatFeedIfNeeded(chatId, stored);
+            const entry = parked || stored;
             if (entry) {
                 feedPosts = entry.feedPosts || [];
                 dmThreads = entry.dmThreads || [];
+                stories = entry.stories || [];
                 smsHidden = entry.smsHidden || [];
                 rpClock = Number(entry.rpClock) || 0;
                 if (dmThreads.length > 0 && dmThreads[0].text !== undefined) {
                     dmThreads = []; // Сброс старого формата DMs
                 }
+                if (!parked) settleImages(feedPosts, dmThreads);
             } else {
                 feedPosts = [];
                 dmThreads = [];
+                stories = [];
                 smsHidden = [];
                 rpClock = 0;
             }
@@ -412,6 +479,7 @@ import * as tavernExtensions from '../../../extensions.js';
         } else {
             feedPosts = [];
             dmThreads = [];
+            stories = [];
             smsHidden = [];
             loadedFeedChatId = null;
         }
@@ -423,8 +491,11 @@ import * as tavernExtensions from '../../../extensions.js';
         return buildProfileLookupFrom(typeof getActiveProfiles === 'function' ? getActiveProfiles() : []);
     }
 
+    /** Все, у кого в сторис записаны имя и ник: авторы и посмотревшие. */
+    const storyPeople = () => stories.flatMap(s => [s, ...(s.viewers || [])]);
+
     function applyLatestProfileInfoToPosts() {
-        if (applyProfilesToFeed(feedPosts, dmThreads, buildProfileLookup(), resolveAuthorProfile)) {
+        if (applyProfilesToFeed([...feedPosts, ...storyPeople()], dmThreads, buildProfileLookup(), resolveAuthorProfile)) {
             saveFeed();
         }
     }
@@ -446,17 +517,60 @@ import * as tavernExtensions from '../../../extensions.js';
                 console.warn('[NOVA] saveFeed(): в памяти данные другого чата — сохраняю под ним, а не под текущим', { loadedFeedChatId, chatId });
             }
             chatBridge.noteChanges();
-            // Храним КОПИИ, а не сами массивы: тут из них вырезаются аватарки, а живые
-            // объекты в памяти должны остаться нетронутыми — на них смотрит весь рендер.
-            const lookup = buildProfileLookup();
-            stContext.extensionSettings.NOVA.chatFeeds[targetChatId] = {
-                feedPosts: feedPosts.map(p => slimForStorage(p, lookup)),
-                dmThreads: dmThreads.map(t => slimForStorage(t, lookup)),
-                rpClock: rpClock,
-                ...(smsHidden.length ? { smsHidden } : {}),
-            };
+            writeFeed(targetChatId, { feedPosts, dmThreads, stories, smsHidden, rpClock });
             stContext.saveSettingsDebounced();
         }
+    }
+
+    /**
+     * Храним КОПИИ, а не сами массивы: тут из них вырезаются аватарки, а живые
+     * объекты в памяти должны остаться нетронутыми — на них смотрит весь рендер.
+     */
+    function writeFeed(chatId, feed) {
+        const lookup = buildProfileLookup();
+        SillyTavern.getContext().extensionSettings.NOVA.chatFeeds[chatId] = {
+            feedPosts: feed.feedPosts.map(p => slimForStorage(p, lookup)),
+            dmThreads: feed.dmThreads.map(t => slimForStorage(t, lookup)),
+            rpClock: feed.rpClock,
+            ...(feed.stories.length ? { stories: feed.stories.map(s => ({ ...slimForStorage(s, lookup), ...(s.viewers ? { viewers: s.viewers.map(v => slimForStorage(v, lookup)) } : {}) })) } : {}),
+            ...(feed.smsHidden.length ? { smsHidden: feed.smsHidden } : {}),
+        };
+    }
+
+    /** Чат переименовали в Таверне: всё, что NOVA хранит по его имени, переезжает следом. */
+    function renameChatData(from, to) {
+        const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+        feedHolds.forEach(h => { if (h.chatId === from) h.chatId = to; });
+        if (parkedFeeds.has(from)) {
+            parkedFeeds.set(to, parkedFeeds.get(from));
+            parkedFeeds.delete(from);
+        }
+        if (!moveChatData(extensionSettings.NOVA, customFolders, from, to)) return;
+        saveSettingsDebounced();
+        if (getCurrentChatId() === to) refreshAfterChatChange({ reload: true });
+    }
+
+    /** Чат удалили в Таверне: его лента больше не нужна. */
+    function forgetChatData(chatId) {
+        const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+        const removed = dropChatData(extensionSettings.NOVA, chatId);
+        if (loadedFeedChatId === chatId) refreshAfterChatChange({ reload: true });
+        parkedFeeds.delete(chatId);
+        if (!removed.length) return;
+        saveSettingsDebounced();
+        releaseNovaImages(removed);
+    }
+
+    function refreshAfterChatChange(options) {
+        storiesView?.close();
+        loadFeed(options);
+        chatBridge.applySettings();
+        chatBridge.scheduleSync(false);
+        chatBridge.scheduleFlush();
+        if ($('#nova-view-feed').hasClass('active')) renderFeed();
+        if ($('#nova-view-dms').hasClass('active')) renderDMs();
+        updateUnreadBadge();
+        updateRelationshipBadge();
     }
 
     /** @param {boolean} [opts.allChats] профиль общий для всех чатов — отношения переезжают на новый ник везде */
@@ -465,7 +579,7 @@ import * as tavernExtensions from '../../../extensions.js';
         const books = allChats ? Object.values(store.relationshipsByChat || {}) : [getRelationshipSettings()];
         const renamed = books.filter(rel => renameRelationship(rel, normHandle(oldHandle), normHandle(newProfile.handle)));
         if (renamed.length) saveRelationshipSettings();
-        if (syncProfileInFeed(feedPosts, dmThreads, oldHandle, newProfile)) {
+        if (syncProfileInFeed([...feedPosts, ...storyPeople()], dmThreads, oldHandle, newProfile)) {
             saveFeed();
             renderFeed();
         }
@@ -484,9 +598,13 @@ import * as tavernExtensions from '../../../extensions.js';
         setHidden: list => { smsHidden = list; },
         loadFeed: () => loadFeed(),
         isFeedOfCurrentChat: () => loadedFeedChatId === getCurrentChatId(),
-        getProfiles: () => getActiveProfiles(),
+        getProfiles: () => {
+            const active = getActiveProfiles();
+            return [...active, ...findQuietAcquaintances(getAllFolders(), active, getCurrentChatId())];
+        },
         isGenerating: thread => isDMGenerating(thread),
-        describe: message => describeDMMessage(message),
+        // Реакции — дело переписки: в строку SMS чата ролевой не идут
+        describe: message => describeDMMessage({ ...message, reactions: undefined }),
         getTheme: thread => getDMTheme(thread?.theme),
         instruction: groups => NovaPrompts.smsInstruction(groups),
         saveFeed: () => saveFeed(),
@@ -567,7 +685,7 @@ import * as tavernExtensions from '../../../extensions.js';
 
     /** Что накопилось с прошлой выгрузки конкретным способом (MARK_SUMMARY или MARK_INSERT). */
     function collectUnsyncedEvents(mark = MARK_SUMMARY) {
-        return collectUnsyncedEventsCore(feedPosts, dmThreads, mark);
+        return { ...collectUnsyncedEventsCore(feedPosts, dmThreads, mark), stories: stories.filter(s => !s[mark]).slice(-15) };
     }
 
     /** Разворачивает события в текст (три куска: легенда, лента, ЛС) — сама логика в lib/events.js. */
@@ -582,6 +700,7 @@ import * as tavernExtensions from '../../../extensions.js';
      */
     function markEventsAsSynced(mark = MARK_SUMMARY) {
         markLatestAsSynced(feedPosts, dmThreads, mark);
+        stories.forEach(s => { s[mark] = true; });
 
         saveFeed();
         renderFeed();
@@ -642,7 +761,7 @@ import * as tavernExtensions from '../../../extensions.js';
         }
 
         const events = collectUnsyncedEvents(MARK_INSERT);
-        if (!events.posts.length && !events.threads.length) {
+        if (!events.posts.length && !events.threads.length && !events.stories.length) {
             toastr.info(t("Нет новых событий для вставки."));
             return;
         }
@@ -680,8 +799,7 @@ import * as tavernExtensions from '../../../extensions.js';
      * пропущенные между отмеченными сообщения станут «прочитанными», хотя фактически
      * в чат не попадут — bindPanelEvents() предупреждает об этом до вызова.
      */
-    function insertSelectedThreadMessages(index, selectedIndices) {
-        const thread = dmThreads[index];
+    function insertSelectedThreadMessages(thread, selectedIndices) {
         if (!thread?.messages?.length) return;
 
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
@@ -730,7 +848,7 @@ import * as tavernExtensions from '../../../extensions.js';
             thread.messages[maxIdx][MARK_INSERT] = true;
             saveFeed();
 
-            openSingleDM(index);
+            openSingleDM(thread);
             renderDMs();
 
             toastr.success(
@@ -805,7 +923,9 @@ import * as tavernExtensions from '../../../extensions.js';
             }
 
             let promptText = NovaPrompts.generateSocialMediaSummary(feedContext, dmContext, novaSummarySize, userProfile.name, previousSummary, legend);
+            const startedIn = getCurrentChatId();
             let summary = await callAI(promptText);
+            if (getCurrentChatId() !== startedIn) throw new Error(t('чат сменился, пересказ не добавлен'));
             // Через общий вырезатель: своя регулярка тут не ловила случай с «Начинать ответ с»,
             // когда открывающий тег остаётся в преднаполнении и в ответ не возвращается
             summary = stripReasoningBlocks(summary).replace(/\s+/g, ' ').trim();
@@ -820,7 +940,7 @@ import * as tavernExtensions from '../../../extensions.js';
             }
         } catch (e) {
             console.error("[NOVA] Sync error:", e);
-            if (!isAuto) toastr.error(t("Не удалось синхронизировать контекст. Ошибка:") + " " + e.message, t("Ошибка"));
+            if (!isAuto) toastr.error(t("Не удалось синхронизировать контекст. Ошибка:") + " " + errorText(e), t("Ошибка"));
         }
     }
 
@@ -1312,13 +1432,13 @@ import * as tavernExtensions from '../../../extensions.js';
         return stContext?.chatId || 'default';
     }
 
-    function getRelationshipSettings() {
+    function getRelationshipSettings(chatId = getCurrentChatId()) {
         const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         if (!ctx?.extensionSettings) return structuredClone(NOVA_RELATIONSHIP_DEFAULTS);
         if (!ctx.extensionSettings.NOVA) ctx.extensionSettings.NOVA = {};
 
         const store = ctx.extensionSettings.NOVA;
-        return ensureRelationshipSettings(store, getCurrentChatId(), NOVA_RELATIONSHIP_DEFAULTS);
+        return ensureRelationshipSettings(store, chatId, NOVA_RELATIONSHIP_DEFAULTS);
     }
 
     function saveRelationshipSettings() {
@@ -1326,13 +1446,13 @@ import * as tavernExtensions from '../../../extensions.js';
         ctx?.saveSettingsDebounced?.();
     }
 
-    function isTrackedHandle(handle) {
-        const rel = getRelationshipSettings();
+    function isTrackedHandle(handle, chatId) {
+        const rel = getRelationshipSettings(chatId);
         return rel.tracked.includes(normHandle(handle));
     }
 
-    function getRelationshipRecord(handle) {
-        const rel = getRelationshipSettings();
+    function getRelationshipRecord(handle, chatId) {
+        const rel = getRelationshipSettings(chatId);
         const key = normHandle(handle);
         return ensureRelationshipRecord(rel, key);
     }
@@ -1404,8 +1524,9 @@ import * as tavernExtensions from '../../../extensions.js';
      * вычищает тег из текста. Тег вырезаем ВСЕГДА, даже если хэндл сейчас не
      * отслеживается — модель могла ошибиться адресатом, а сырая разметка в посте
      * недопустима в любом случае (см. тот же принцип у absorbImageTag).
+     * @param {string} [chatId] чат, где шёл разговор: пока ждали ответ, могли открыть другой
      */
-    function absorbRelationshipTag(item) {
+    function absorbRelationshipTag(item, chatId) {
         if (!item) return;
         const handle = item.handle || item.sender_handle || item.author_handle;
         const found = extractRelationshipTag(item.text);
@@ -1415,13 +1536,13 @@ import * as tavernExtensions from '../../../extensions.js';
         // item.text — при переэкранировании тега они расходятся посимвольно,
         // и .replace(found.tag, '') на исходном тексте молча ничего не находил.
         item.text = String(found.source).replace(found.tag, '').replace(/\s{2,}/g, ' ').trim();
-        if (!handle || !isTrackedHandle(handle)) return;
+        if (!handle || !isTrackedHandle(handle, chatId)) return;
 
         const parsed = parseRelationshipData(found.data);
         // Нечего запоминать и нечего откатывать — не создаём пустую запись
         if (!parsed) return;
 
-        const rec = getRelationshipRecord(handle);
+        const rec = getRelationshipRecord(handle, chatId);
         const { tierChange, eventId } = applyRelationshipUpdate(rec, parsed);
         if (tierChange) {
             const name = item.name || item.sender_name || handle;
@@ -1434,7 +1555,7 @@ import * as tavernExtensions from '../../../extensions.js';
             // откатит именно эту запись, а не последнюю по времени
             item.relationshipEvent = { handle: normHandle(handle), id: eventId };
             // Бейдж на вкладке копится на каждое событие (тосты на каждое были бы навязчивы)
-            const rel = getRelationshipSettings();
+            const rel = getRelationshipSettings(chatId);
             rel.unreadCount = (rel.unreadCount || 0) + 1;
             updateRelationshipBadge();
         }
@@ -1997,7 +2118,8 @@ import * as tavernExtensions from '../../../extensions.js';
             .slice(0, budget);
     }
 
-    async function attachGeneratedImages(items, onProgress = null) {
+    /** @param {object} hold holdFeed() вызывающего: чья это лента и открыта ли она ещё */
+    async function attachGeneratedImages(items, onProgress, hold) {
         const budget = getImageBudget();
         if (!budget) return 0;
 
@@ -2030,6 +2152,8 @@ import * as tavernExtensions from '../../../extensions.js';
         let done = 0;
 
         for (const item of targets) {
+            // Чат сменили: рефы и внешность были бы уже от других героев. Остальным — «Повторить»
+            if (!hold.isOpen()) break;
             item.imageQueueActive = true;
             // Отрисовать «генерируется N/T» ДО запроса к провайдеру, а не только
             // после — иначе следующий элемент очереди молчит все секунды ожидания,
@@ -2054,7 +2178,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 if (onProgress) onProgress(done, targets.length, item);
             } catch (e) {
                 console.error('[NOVA] Не удалось сгенерировать картинку', e);
-                toastr.error(`${t('Картинка не сгенерирована:')} ${e.message || e}`, 'NOVA');
+                toastr.error(`${t('Картинка не сгенерирована:')} ${errorText(e)}`, 'NOVA');
                 // Промпт сохраняем и для неудачи — без него нечем будет повторить
                 // генерацию по кнопке на затычке
                 item.imagePrompt = prompt;
@@ -2443,7 +2567,7 @@ import * as tavernExtensions from '../../../extensions.js';
             // Сначала переписываем ссылки, и только потом удаляем старые копии:
             // живая лента берёт объекты из настроек, поэтому перечитываем её
             rewriteNovaPaths(pathMap);
-            loadFeed();
+            loadFeed({ reload: true });
             ctx.saveSettingsDebounced();
             // Таверна пишет настройки на диск с задержкой ~1 с — ждём, чтобы старый
             // файл не исчез раньше, чем на диске окажется ссылка на новый
@@ -2598,7 +2722,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 const ctx = locateItemContext(it);
                 return (ctx.type === 'post' || ctx.type === 'reply') && ctx.feedIndex === openIndex;
             })) {
-                openSinglePost(openIndex);
+                openSinglePost(openIndex, { front: false });
             }
         }
 
@@ -2632,14 +2756,16 @@ import * as tavernExtensions from '../../../extensions.js';
         // (ровно то, что показал скриншот бага).
         item.imagePending = true;
 
+        const hold = holdFeed();
         const refresh = () => {
-            saveFeed();
+            hold.save();
+            if (!hold.isOpen()) return;
             renderFeed();
             renderDMs();
             refreshOpenDetailViewsFor(item);
         };
         refresh(); // спиннер вместо затычки должен появиться сразу, не после ответа сервера
-        const done = await attachGeneratedImages([item], refresh);
+        const done = await attachGeneratedImages([item], refresh, hold);
         // Бюджет картинок мог за это время обнулиться в настройках — тогда
         // attachGeneratedImages выходит рано, ничего в item не трогая. imagePending,
         // который мы выставили выше, так и останется висеть, а рендер спиннера
@@ -2651,6 +2777,7 @@ import * as tavernExtensions from '../../../extensions.js';
             delete item.image_prompt;
             refresh();
         }
+        hold.release();
     }
 
     $(document).on('click', '.nova-image-retry-btn', function(e) {
@@ -2673,7 +2800,7 @@ import * as tavernExtensions from '../../../extensions.js';
             $(previewSelector).show().find('img').attr('src', dataUrl);
         } catch (e) {
             console.error('[NOVA] Не удалось подготовить изображение', e);
-            toastr.error(t('Не удалось обработать изображение:') + ' ' + (e.message || ''));
+            toastr.error(t('Не удалось обработать изображение:') + ' ' + errorText(e));
         }
     }
 
@@ -2737,10 +2864,12 @@ import * as tavernExtensions from '../../../extensions.js';
         const refreshOpenViews = () => {
             postComposer?.photoChanged(item);
             if ((ctx.type === 'post' || ctx.type === 'reply') && $('#nova-view-single-post').hasClass('active')) {
-                openSinglePost(ctx.feedIndex);
+                const { feedIndex } = locateItemContext(item);
+                if (feedPosts[feedIndex] && feedPosts[feedIndex] === currentSinglePost) openSinglePost(feedIndex, { front: false });
             }
-            if (ctx.type === 'dm' && $('#nova-view-single-dm').hasClass('active') && $('#nova-view-single-dm').attr('data-thread-handle') === ctx.threadHandle) {
-                openSingleDM(ctx.threadIndex);
+            const thread = ctx.type === 'dm' && dmThreads.find(th => th.messages?.includes(item));
+            if (thread && isViewingThread(thread)) {
+                openSingleDM(thread);
             }
         };
 
@@ -3112,7 +3241,7 @@ import * as tavernExtensions from '../../../extensions.js';
                     setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
                 } catch (e) {
                     console.error('[NOVA] Не удалось скачать картинку', e);
-                    toastr.error(t('Не удалось скачать картинку:') + ' ' + (e.message || e));
+                    toastr.error(t('Не удалось скачать картинку:') + ' ' + errorText(e));
                 }
             });
 
@@ -3178,6 +3307,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 // видно, что с картинкой что-то происходит, а не старая версия
                 // как ни в чём не бывало.
                 item.imageRegenerating = true;
+                const hold = holdFeed();
                 renderFeed();
                 refreshOpenViews();
 
@@ -3199,7 +3329,7 @@ import * as tavernExtensions from '../../../extensions.js';
                     item.image_prompt = promptText;
                     delete item.imageRegenerating;
 
-                    saveFeed();
+                    hold.save();
                     renderFeed();
                     refreshOpenViews();
 
@@ -3210,7 +3340,7 @@ import * as tavernExtensions from '../../../extensions.js';
                     if (!viewerClosed) renderViewer();
                 } catch (e) {
                     console.error('[NOVA] Ошибка перегенерации', e);
-                    toastr.error(t('Ошибка:') + ' ' + (e.message || e));
+                    toastr.error(t('Ошибка:') + ' ' + errorText(e));
                     delete item.imageRegenerating;
                     // Значок в фоне мог уже показаться (пользователь успел закрыть
                     // вьюер и уйти) — без этого он так и остался бы крутиться там
@@ -3219,6 +3349,8 @@ import * as tavernExtensions from '../../../extensions.js';
                     refreshOpenViews();
                     $overlay.find('.nova-photo-viewer-actions').css('opacity', 1);
                     $loader.remove();
+                } finally {
+                    hold.release();
                 }
             };
 
@@ -3304,12 +3436,12 @@ import * as tavernExtensions from '../../../extensions.js';
     }
 
     // Collect all active NPCs and characters (с учётом отключённых персонажей)
-    function getActiveProfiles() {
+    function getActiveProfiles({ withDisabled = false } = {}) {
         const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : null;
         return buildActiveProfiles(stContext, {
             personaAvatarId: stContext ? currentPersonaAvatarId() : null,
             activePersona: stContext ? getActivePersonaEntry() : null,
-            disabledGroupChars, defaultFolder, customFolders,
+            disabledGroupChars: withDisabled ? new Set() : disabledGroupChars, defaultFolder, customFolders,
         });
     }
 
@@ -3330,6 +3462,8 @@ import * as tavernExtensions from '../../../extensions.js';
         const settings = stContext.extensionSettings?.NOVA || {};
         const depth = parseInt($('#nova-context-size').val()) || 50;
         const powerUser = stContext.powerUserSettings || {};
+        // Скрытое в Таверне скрыто и от NOVA
+        const visibleChat = stContext.chat.filter(m => !m.is_system);
         let contextParts = [];
 
         // 1. Persona (User)
@@ -3375,7 +3509,7 @@ import * as tavernExtensions from '../../../extensions.js';
             try {
                 // Формат как в script.js: строки «имя: сообщение», новые первыми.
                 // isDryRun = true — только читаем, без событий и без сдвига таймеров у записей.
-                const chatForWI = stContext.chat
+                const chatForWI = visibleChat
                     .slice(-depth)
                     .map(m => `${m.name}: ${m.mes}`)
                     .reverse();
@@ -3410,7 +3544,7 @@ import * as tavernExtensions from '../../../extensions.js';
         }
 
         // 5. Recent Chat History
-        const recent = stContext.chat.slice(-depth)
+        const recent = visibleChat.slice(-depth)
             .map(m => ({ name: m.name, mes: thread ? withoutMirrored(m, thread.messages) : m.mes }))
             .filter(m => m.mes)
             .map(m => `${m.name}: ${m.mes}`).join('\n');
@@ -3448,15 +3582,155 @@ import * as tavernExtensions from '../../../extensions.js';
         store.chatFeeds[chatId] = {
             ...structuredClone(source),
             ...(ownDms ? { dmThreads: store.chatFeeds[chatId]?.dmThreads || [], smsHidden } : {}),
+            ...(stories.length ? { stories } : {}),
         };
         const relationships = store.relationshipsByChat?.[sourceId];
         if (relationships && !getRelationshipSettings().tracked.length) store.relationshipsByChat[chatId] = structuredClone(relationships);
-        loadFeed();
+        loadFeed({ reload: true });
         saveFeed();
         chatBridge.scheduleSync(false);
         renderFeed();
         updateUnreadBadge();
         updateRelationshipBadge();
+    }
+
+    // Кружки, просмотр и «Новая сторис» (lib/stories-view.js) — создаётся вместе с панелью
+    let storiesView = null;
+
+    const getUser = () => getActiveProfiles().find(p => p.isUser) || { name: SillyTavern.getContext().name1 || t('Вы'), handle: '@user', color: '#1da1f2' };
+
+    function renderStories() {
+        storiesView?.renderTray(document.getElementById('nova-feed-container'));
+    }
+
+    function setupStories() {
+        const person = p => getActiveProfiles().find(a => normHandle(a.handle) === normHandle(p.handle)) || p;
+        const getStory = id => stories.find(s => s.id === id);
+        const drawing = new Map();
+        const drawStory = async id => {
+            const { imagePrompt, image_opts } = getStory(id);
+            const startedIn = loadedFeedChatId;
+            const uploaded = await uploadNovaImageWithThumbnail(await drawShot(imagePrompt, image_opts));
+            // Пока рисовалось, сторис удалили или открыли другой чат
+            const story = loadedFeedChatId === startedIn ? getStory(id) : null;
+            if (!story) return releaseNovaImages(uploaded);
+            story.image = uploaded.image;
+            story.thumbnail = uploaded.thumbnail;
+            // В личке могла ждать отметка в этой сторис — теперь у неё есть картинка
+            const refs = dmThreads.flatMap(th => (th.messages || []).map(m => m.storyMention || m.storyReply)).filter(ref => ref?.id === id);
+            refs.forEach(ref => { ref.thumbnail = story.thumbnail || story.image; });
+            saveFeed();
+            const open = dmThreads.find(th => th.messages === openDMMessages);
+            if (refs.length && open && isViewingThread(open)) openSingleDM(open);
+        };
+
+        storiesView = createStoriesView({
+            t, getStory,
+            host: document.getElementById('nova-panel-container'),
+            getGroups: () => groupStories(stories, rpClock, getUser()),
+            age: story => describePostAge(story),
+            avatar: (p, size) => renderThreadAvatar(person(p), size),
+            emoji: e => reactionEmoji(e),
+            userHandle: () => getUser().handle,
+            people: () => getActiveProfiles().filter(p => !p.isUser),
+            canDraw: () => !!getActiveImageProfile(),
+            // Закрыли и открыли снова — ждём ту же картинку, а не рисуем вторую
+            draw: (id) => {
+                if (!drawing.has(id)) drawing.set(id, drawStory(id).finally(() => drawing.delete(id)));
+                return drawing.get(id);
+            },
+            onSeen: story => { story.seen = true; saveFeed(); renderStories(); },
+            onReply: replyToStory,
+            onDelete: (story) => {
+                stories = stories.filter(s => s.id !== story.id);
+                saveFeed();
+                releaseNovaImages(story);
+                renderStories();
+            },
+            onViewer: viewer => (viewer.replied ? openDMWith(person(viewer)) : openPublicProfile(person(viewer))),
+            menu: showItemActionMenu,
+            confirm: novaConfirm,
+            readImage: file => compressImageFile(file),
+            askPrompt: () => novaPrompt(t('Что нарисовать?'), t('Опишите фото'), 'text', true),
+            drawImage: prompt => drawShot(prompt, { aspect_ratio: STORY_ASPECT }),
+            makeRepost: repostRef,
+            publish: async ({ text, bg, friends, image, prompt, repost, mentions }) => {
+                const startedIn = loadedFeedChatId;
+                const photo = image ? await uploadNovaImageWithThumbnail(image) : null;
+                if (loadedFeedChatId !== startedIn) {
+                    releaseNovaImages(photo);
+                    throw new Error(t('чат сменился, сторис не добавлена'));
+                }
+                const user = getUser();
+                stories.push({
+                    id: newStoryId(), handle: user.handle, name: user.name, avatar: user.avatar || '', color: user.color,
+                    text, bg, rpMinutes: rpClock,
+                    ...(friends ? { friends: true } : {}),
+                    ...(repost ? { repost } : {}),
+                    ...(mentions.length ? { mentions } : {}),
+                    ...(photo ? { image: photo.image, thumbnail: photo.thumbnail } : {}),
+                    ...(photo && prompt ? { imagePrompt: prompt, image_opts: { aspect_ratio: STORY_ASPECT } } : {}),
+                    ...(photo && !prompt ? { userPhoto: true } : {}),
+                });
+                saveFeed();
+                renderStories();
+            },
+            onError: message => toastr.error(message, 'NOVA'),
+        });
+        renderStories();
+    }
+
+    /** Сообщение от персонажа по поводу сторис: переписка поднимается наверх. */
+    function receiveStoryDM(author, fields, toast) {
+        let thread = dmThreads.find(th => !th.isGroup && normHandle(th.handle) === normHandle(author.handle));
+        dmThreads = dmThreads.filter(th => th !== thread);
+        thread ??= { name: author.name, handle: author.handle, avatar: author.avatar, color: author.color, unread: 0, messages: [] };
+        dmThreads.unshift(thread);
+        thread.messages.push({
+            text: '', ...fields,
+            sender: 'npc', sender_name: author.name, sender_handle: author.handle,
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        });
+        thread.unread += 1;
+        toastr.success(`${author.name}: ${toast}`);
+        updateUnreadBadge();
+    }
+
+    /** Ответ или реакция на сторис уходит автору в личку. */
+    function replyToStory(story, text) {
+        openDMWith(getActiveProfiles().find(p => normHandle(p.handle) === normHandle(story.handle)) || story);
+        const index = dmThreads.findIndex(th => !th.isGroup && normHandle(th.handle) === normHandle(story.handle));
+        if (index === -1) return;
+        dmThreads[index].messages.push({
+            text, storyReply: storyRef(story), sender: 'user',
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        });
+        saveFeed();
+        openSingleDM(index);
+        generateDMResponse(index);
+    }
+
+    /** Живые сторис игрока для промпта ленты — и его новые фото, которые модель ещё не видела. */
+    async function collectOwnStories(userHandle, firstImage) {
+        const own = stories.filter(s => isStoryAlive(s, rpClock) && normHandle(s.handle) === normHandle(userHandle));
+        const images = [];
+        const notes = [];
+        for (const story of own) {
+            // Фото показываем один раз: дальше его заменяет описание от модели
+            const dataUrl = story.userPhoto && !story.imagePrompt && !story.photoShown && images.length < 3 ? await readPostPhoto(story.image) : '';
+            if (dataUrl) {
+                images.push(dataUrl);
+                story.photoShown = true;
+            }
+            notes.push({
+                what: describeStory(story, NovaPrompts.rp().chat),
+                friends: !!story.friends,
+                tagged: !!story.mentions?.length,
+                seenBy: (story.viewers || []).map(v => `${v.handle}${v.replied ? ' (answered)' : ''}`).join(', '),
+                photoNote: dataUrl ? `[its photo is image #${firstImage + images.length} attached to this request]` : '',
+            });
+        }
+        return { own, images, notes };
     }
 
     function renderFeed() {
@@ -3473,6 +3747,9 @@ import * as tavernExtensions from '../../../extensions.js';
             $('#nova-feed-confirm-delete-btn').hide();
         }
         updateFeedFabs();
+        renderStories();
+        syncOpenPostIndex();
+        if (isFeedGenerating()) showFeedLoader();
 
         if (feedPosts.length === 0) {
             const siblings = findSiblingFeeds(SillyTavern.getContext().extensionSettings?.NOVA?.chatFeeds, getCurrentChatId(), SillyTavern.getContext().name2);
@@ -3588,17 +3865,30 @@ import * as tavernExtensions from '../../../extensions.js';
         });
     }
 
-    function openSinglePost(index) {
+    const isViewingPost = post => currentSinglePost === post && $('#nova-view-single-post').hasClass('active');
+
+    /** Лента сдвинулась — номера в разметке открытого поста указывали бы на чужой. */
+    function syncOpenPostIndex() {
+        if (!currentSinglePost) return;
+        const index = feedPosts.indexOf(currentSinglePost);
+        if (index === -1) return;
+        for (const name of ['index', 'top-index', 'findex']) {
+            $('#nova-view-single-post').find(`[data-${name}]`).attr(`data-${name}`, index).data(name, index);
+        }
+    }
+
+    /** @param {boolean} [opts.front] false — только обновить, не поднимая поверх остального */
+    function openSinglePost(index, { front = true } = {}) {
         const post = feedPosts[index];
         if (!post) return;
 
         // Открытие ДРУГОГО поста сбрасывает выбор — иначе плашка «Удалить (3)»
         // могла бы выжить из прошлого треда и удалить не то
-        if (currentSinglePostIndex !== index) {
+        if (currentSinglePost !== post) {
             replySelectMode = false;
             selectedReplyKeys.clear();
         }
-        currentSinglePostIndex = index;
+        currentSinglePost = post;
 
         if (replySelectMode) {
             $('#nova-reply-cancel-select-btn').show();
@@ -3782,6 +4072,14 @@ import * as tavernExtensions from '../../../extensions.js';
             const $loader = $(`<div class="nova-reply"><div class="nova-typing-dots"><div class="nova-typing-dot"></div><div class="nova-typing-dot"></div><div class="nova-typing-dot"></div></div></div>`);
             $('#nova-single-post-replies').append($loader);
 
+            const hold = holdFeed();
+            // Ушли с поста — ответ ляжет в ветку молча
+            const refresh = () => {
+                if (!hold.isOpen()) return;
+                if (isViewingPost(post)) openSinglePost(feedPosts.indexOf(post), { front: false });
+                renderFeed();
+            };
+            const target = replyTarget;
             try {
                 const chatContext = await getChatContext();
                 const profilesInfo = activeProfiles.map(p => promptProfileLine(p, { bullet: true })).join('\n');
@@ -3805,7 +4103,7 @@ import * as tavernExtensions from '../../../extensions.js';
                         if (p.replies) collectReplies(p.replies);
                     });
                     collectReplies(mappedPosts);
-                    flatReplies.forEach(absorbRelationshipTag);
+                    flatReplies.forEach(r => absorbRelationshipTag(r, hold.chatId));
                     flatReplies.forEach(absorbMusicTag);
 
                     // Всё сгенерированное — ветка ПОД реплаем юзера. Раньше первый ответ
@@ -3813,20 +4111,23 @@ import * as tavernExtensions from '../../../extensions.js';
                     // ветка выглядела как разговор с первым отвечающим, а не с юзером.
                     userReply.replies.push(...mappedPosts);
 
-                    saveFeed();
-                    openSinglePost(feedPosts.indexOf(post));
-                    renderFeed();
+                    hold.save();
+                    refresh();
                 }
             } catch (e) {
                 console.error(e);
                 toastr.error(t("Ошибка при генерации ответа:") + " " + describeApiError(e));
-                const failedIdx = replyTarget.targetArray.indexOf(userReply);
-                if (failedIdx !== -1) replyTarget.targetArray.splice(failedIdx, 1);
-                saveFeed();
-                $('#nova-single-post-reply-input').val(text);
-                openSinglePost(feedPosts.indexOf(post));
-                renderFeed();
+                // Возвращаем текст в поле, если оно ещё перед глазами и свободно; иначе ответ остаётся в ветке
+                const $input = $('#nova-single-post-reply-input');
+                if (hold.isOpen() && isViewingPost(post) && !$input.val().trim()) {
+                    const failedIdx = target.targetArray.indexOf(userReply);
+                    if (failedIdx !== -1) target.targetArray.splice(failedIdx, 1);
+                    $input.val(text);
+                }
+                hold.save();
+                refresh();
             } finally {
+                hold.release();
                 $loader.remove();
             }
         });
@@ -3843,7 +4144,7 @@ import * as tavernExtensions from '../../../extensions.js';
             }
         }
 
-        bringOverlayToFront(document.getElementById('nova-view-single-post'));
+        if (front) bringOverlayToFront(document.getElementById('nova-view-single-post'));
         $('#nova-view-single-post').addClass('active');
     }
 
@@ -3965,7 +4266,7 @@ import * as tavernExtensions from '../../../extensions.js';
                     });
                 } catch (e) {
                     console.error('[NOVA] Не удалось подготовить аватар группы', e);
-                    toastr.error(t('Не удалось обработать изображение:') + ' ' + (e.message || ''));
+                    toastr.error(t('Не удалось обработать изображение:') + ' ' + errorText(e));
                 }
             });
 
@@ -4078,7 +4379,7 @@ import * as tavernExtensions from '../../../extensions.js';
                         </div>
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px;">
                             <div class="nova-dm-text" style="color: var(--nova-text-muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 80%;">
-                                ${lastMsg.sender === 'user' ? `${t('Вы')}: ` : ''}${lastMsg.sticker ? `${t('Стикер')} «${escapeHtml(lastMsg.sticker.name)}»` : escapeHtml(lastMsg.text)}
+                                ${lastMsg.sender === 'user' ? `${t('Вы')}: ` : ''}${lastMsg.sticker ? `${t('Стикер')} «${escapeHtml(lastMsg.sticker.name)}»` : lastMsg.voice ? `<i class="fa-solid fa-microphone"></i> ${t('Голосовое')}` : lastMsg.storyMention ? t('Отметка в сторис') : escapeHtml(lastMsg.text)}
                             </div>
                             ${unreadBadge}
                         </div>
@@ -4199,7 +4500,7 @@ import * as tavernExtensions from '../../../extensions.js';
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
         if (command.type === 'photo') {
-            return { ...base, awaitingCommandPhoto: true, imagePending: true };
+            return { ...base, awaitingCommandPhoto: true, imagePending: true, image_prompt: command.description };
         }
         // Карточка сразу видна с тем, что ввёл игрок — не пустой слот, как у фото,
         // ждать тут особо нечего. Но названия он мог набрать вольно ("монеточка нет
@@ -4215,16 +4516,128 @@ import * as tavernExtensions from '../../../extensions.js';
         };
     }
 
-    // Какой тред открыт сейчас — чтобы не тащить выбранную картинку в соседнюю переписку
-    let openDMIndex = null;
+    // ─── Реакции и голосовые (lib/dm-extras.js) ────────────────────────────────
 
-    function openSingleDM(index) {
-        const thread = dmThreads[index];
+    const getNovaSettings = () => SillyTavern.getContext().extensionSettings.NOVA || {};
+    const EMOJI_BASE = `scripts/extensions/${EXTENSION_PATH}/assets/emoji`;
+    const reactionEmoji = (e, style = emojiStyle(getNovaSettings().emoji_style)) => renderEmoji(e, style, EMOJI_BASE);
+    const renderMessageReactions = message => renderReactions(message, { emoji: e => reactionEmoji(e), youWord: t('Вы') });
+
+    // Проигрывание и расшифровка — создаётся вместе с панелью
+    let dmVoices = null;
+    // Поле ввода сейчас записывает голосовое
+    let dmVoiceMode = false;
+
+    /** Реакция игрока. Запроса не делает: персонаж увидит её в истории при следующем ответе. */
+    function reactToMessage(target, e) {
+        setReaction(target.message, 'user', e, { toggle: true });
+        saveFeed();
+        const $box = $(`#nova-single-dm-messages .nova-dm-message-wrapper[data-msg-index="${target.msgIndex}"] .nova-msg-reactions`);
+        $box.html(renderMessageReactions(target.message));
+        $box.find('.mine').addClass('pop');
+        const list = $('#nova-single-dm-messages')[0];
+        if (target.msgIndex === target.thread.messages.length - 1) list.scrollTop = list.scrollHeight;
+    }
+
+    function setupMessageExtras() {
+        const list = document.getElementById('nova-single-dm-messages');
+        const locked = () => $(list).is('.delete-mode, .insert-mode');
+        const targetOf = el => resolveLongPressDMTarget($(el));
+        dmVoices = wireVoices(list, {
+            locked,
+            messageOf: el => targetOf(el)?.message,
+            onHeard: message => { message.heard = true; saveFeed(); },
+        });
+        wireDoubleTap(list, wrapper => {
+            const e = quickReaction(getNovaSettings().quick_reaction);
+            const target = targetOf(wrapper);
+            if (e && target && !locked() && canReact(target.message)) reactToMessage(target, e);
+        });
+        $(list).on('click', '.nova-msg-reaction', function() {
+            const target = targetOf(this);
+            if (target && !locked()) reactToMessage(target, this.dataset.e);
+        }).on('click', '.nova-dm-react-btn', function() {
+            const target = targetOf(this);
+            if (target) openDMMessageMenu(target, $(this));
+        });
+        $('#nova-single-dm-reply-input').on('input.novaVoice', syncDMVoiceMode);
+        $('#nova-dm-voice-cancel').on('click', () => setDMVoiceMode(false));
+    }
+
+    const isSystemMessage = m => !!(m.avatarSuggestion || m.wallpaperChange || m.themeChange);
+    /** Персонаж мог ответить одной реакцией, без слов. */
+    const isAnswered = m => !!m.reactions?.some(r => r.by !== 'user');
+    const canReact = m => !isSystemMessage(m) && !m.storyMention;
+
+    function setDMVoiceMode(on) {
+        dmVoiceMode = on;
+        syncDMVoiceMode();
+        $('#nova-single-dm-reply-input').trigger('focus');
+    }
+
+    /** Пустое поле — микрофон, с текстом или фото — отправка. */
+    function syncDMVoiceMode() {
+        const $input = $('#nova-single-dm-reply-input');
+        const mic = !dmVoiceMode && !String($input.val() || '').trim() && !pendingImages.dm;
+        const label = mic ? t('Записать голосовое') : t('Отправить');
+        $('#nova-single-dm-reply-btn').attr({ title: label, 'aria-label': label })
+            .find('i').attr('class', `fa-solid ${mic ? 'fa-microphone' : 'fa-paper-plane'}`);
+        $input.attr('placeholder', dmVoiceMode ? t('Что сказать в голосовом') : t('Написать сообщение...'));
+        $('#nova-view-single-dm').toggleClass('nova-dm-voice', dmVoiceMode);
+    }
+
+    // Сообщения открытой переписки — чтобы не тащить выбранную картинку в соседнюю
+    let openDMMessages = null;
+
+    /**
+     * Переписка по месту в списке или по ней самой. Держать место нельзя: пришло
+     * сообщение от другого — список сдвинулся, и по старому месту уже чужая переписка.
+     */
+    function resolveThread(ref) {
+        if (typeof ref === 'number') return dmThreads[ref];
+        if (!ref || dmThreads.includes(ref)) return ref;
+        // После перечитывания ленты объект новый, а сообщения те же
+        return dmThreads.find(th => th.messages === ref.messages);
+    }
+
+    const isViewingThread = thread => dmThreads.includes(resolveThread(thread))
+        && $('#nova-view-single-dm').hasClass('active') && $('#nova-view-single-dm').attr('data-thread-handle') === thread.handle;
+
+    // Кому сейчас пишет модель — под перепиской точки «печатает»
+    const dmTyping = new Set();
+
+    function showDMTyping() {
+        $('#nova-single-dm-loader').remove();
+        const $messages = $('#nova-single-dm-messages');
+        $messages.append(`
+            <div id="nova-single-dm-loader" style="display: flex; flex-direction: column; align-items: flex-start; margin-bottom: 12px; align-self: flex-start;">
+                <div style="background: var(--nova-dm-other-bubble, var(--nova-surface-hover)); color: var(--nova-dm-other-text, var(--nova-text)); padding: 14px 18px; border-radius: 16px 16px 16px 4px; display: flex; align-items: center; gap: 8px;">
+                    <div class="nova-typing-dots">
+                        <div class="nova-typing-dot"></div>
+                        <div class="nova-typing-dot"></div>
+                        <div class="nova-typing-dot"></div>
+                    </div>
+                </div>
+            </div>`);
+        $messages.scrollTop($messages[0].scrollHeight);
+    }
+
+    /** Запрос не прошёл, а сообщения с вложениями остались: повторяем с той же картинкой. */
+    async function retryDM(thread) {
+        if (isDMGenerating(thread)) return;
+        const unanswered = thread.messages.slice(-countUnanswered(thread.messages) || thread.messages.length);
+        const photo = unanswered.map(m => (m.userPhoto && m.image) || m.avatarSuggestion?.image || m.wallpaperChange?.image).find(Boolean);
+        generateDMResponse(thread, photo ? await readPostPhoto(photo) : null);
+    }
+
+    function openSingleDM(ref) {
+        const thread = resolveThread(ref);
         if (!thread) return;
 
-        if (openDMIndex !== index) {
+        if (openDMMessages !== thread.messages) {
             clearPendingImage('dm');
-            openDMIndex = index;
+            dmVoiceMode = false;
+            openDMMessages = thread.messages;
         }
 
         thread.unread = 0;
@@ -4234,6 +4647,10 @@ import * as tavernExtensions from '../../../extensions.js';
 
         $('#nova-single-dm-name').text(thread.name);
         $('#nova-single-dm-handle').text(describeThreadSubtitle(thread));
+        $('#nova-single-dm-person').toggleClass('nova-clickable-profile', !thread.isGroup)
+            .attr(thread.isGroup
+                ? { 'data-handle': null, role: null, tabindex: null, title: null }
+                : { 'data-handle': thread.handle, role: 'button', tabindex: 0, title: t('Открыть профиль') });
         // Сравнение «этот ли тред открыт» раньше шло по тексту подписи — у групп он больше не хэндл
         $('#nova-view-single-dm').attr('data-thread-handle', thread.handle || '');
 
@@ -4252,8 +4669,9 @@ import * as tavernExtensions from '../../../extensions.js';
 
         // У группы аватар можно сменить — жмём по нему
         const $avatarBox = $('#nova-single-dm-avatar-container').html(renderThreadAvatar(thread, 40));
-        $avatarBox.toggleClass('nova-avatar-editable', !!thread.isGroup)
-            .attr('title', thread.isGroup ? t('Сменить аватар группы') : '');
+        $avatarBox.toggleClass('nova-avatar-editable', !!thread.isGroup).toggleClass('nova-clickable-profile', !thread.isGroup)
+            .attr('data-handle', thread.isGroup ? null : thread.handle)
+            .attr('title', thread.isGroup ? t('Сменить аватар группы') : t('Открыть профиль'));
 
         $avatarBox.off('click').on('click', () => {
             if (!thread.isGroup) return;
@@ -4268,12 +4686,12 @@ import * as tavernExtensions from '../../../extensions.js';
                 const dataUrl = await compressImageFile(file, 512);
                 thread.avatar = await uploadNovaImage(dataUrl);
                 saveFeed();
-                openSingleDM(index);
+                openSingleDM(thread);
                 renderDMs();
                 toastr.success(t('Аватар группы обновлён'));
             } catch (e) {
                 console.error('[NOVA] Не удалось сменить аватар группы', e);
-                toastr.error(t('Не удалось обновить аватар:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось обновить аватар:') + ' ' + errorText(e));
             }
         });
 
@@ -4293,7 +4711,7 @@ import * as tavernExtensions from '../../../extensions.js';
         const activeProfiles = getActiveProfiles();
         const userProfile = activeProfiles.find(ap => ap.isUser) || { name: stContext.name1 || t('Вы'), color: '#1da1f2' };
 
-        thread.messages = thread.messages || [];
+        openDMMessages = thread.messages ??= [];
 
         // Голубая метка «докуда уже вставлено» — сообщения до и включая неё
         // повторно выбрать для вставки нельзя, чекбокс для них не рисуем вовсе
@@ -4327,7 +4745,13 @@ import * as tavernExtensions from '../../../extensions.js';
             const text = formatPostText(msg.text);
             const music = renderMusicShare(msg);
             const photo = renderAttachedImage({...msg, type: 'dm', msgIndex: msgIndex}, msg.text ? '' : 'margin-top: 0;');
-            const bubbleHtml = msg.image
+            const storyQuote = msg.storyReply || msg.storyMention;
+            const quote = storyQuote ? renderStoryQuote(storyQuote, isUser, t, { mention: !!msg.storyMention }) : '';
+            const bubbleHtml = msg.storyReply && !msg.image && !music && isReaction(msg.text)
+                ? `<div class="nova-dm-reaction">${reactionEmoji(msg.text)}</div>`
+                : msg.voice
+                ? `<div class="nova-dm-voice-bubble" style="background: ${bgColor}; color: ${textColor}; border-radius: ${borderRadius};">${renderVoice(msg, { t, open: dmVoices?.isOpen(msg) })}</div>`
+                : msg.image
                 ? `<div class="nova-dm-photo-bubble" style="background: ${bgColor}; color: ${textColor}; border-radius: ${borderRadius};">
                         ${msg.text ? `<div class="nova-dm-photo-text">${text}</div>` : ''}
                         ${photo}
@@ -4338,18 +4762,31 @@ import * as tavernExtensions from '../../../extensions.js';
             const msgHtml = `
                 <div class="nova-dm-message-wrapper" data-msg-index="${msgIndex}" style="display: flex; flex-direction: column; align-items: ${alignSelf}; margin-bottom: 12px; max-width: min(85%, 420px); ${msg.image ? 'width: 100%;' : ''} align-self: ${alignSelf};">
                     ${senderNameHtml}
-                    <div style="display: flex; align-items: center; gap: 8px; ${msg.image ? 'width: 100%;' : ''} flex-direction: ${isSystemCard ? 'row' : rowDirection};">
+                    ${quote}
+                    <div class="nova-dm-row" style="display: flex; align-items: center; gap: 8px; ${msg.image ? 'width: 100%;' : ''} flex-direction: ${isSystemCard ? 'row' : rowDirection};">
                         <input type="checkbox" class="nova-dm-delete-checkbox" style="display: none; width: 18px; height: 18px; accent-color: #f44336; cursor: pointer; flex-shrink: 0;">
                         ${msgIndex > lastInsertedIdx ? `<input type="checkbox" class="nova-dm-insert-checkbox" style="display: none; width: 18px; height: 18px; accent-color: var(--nova-accent); cursor: pointer; flex-shrink: 0;">` : ''}
-                        ${msg.sticker ? renderStickerMessage(msg.sticker) : msg.avatarSuggestion ? renderAvatarSuggestionCard(msg.avatarSuggestion, thread) : msg.wallpaperChange ? renderWallpaperChangeCard(msg.wallpaperChange, thread) : msg.themeChange ? renderThemeChangeCard(msg.themeChange, thread) : msg.transfer ? renderTransferCard(msg.transfer, isUser) : bubbleHtml}
+                        ${msg.sticker ? renderStickerMessage(msg.sticker) : msg.avatarSuggestion ? renderAvatarSuggestionCard(msg.avatarSuggestion, thread) : msg.wallpaperChange ? renderWallpaperChangeCard(msg.wallpaperChange, thread) : msg.themeChange ? renderThemeChangeCard(msg.themeChange, thread) : msg.transfer ? renderTransferCard(msg.transfer, isUser) : msg.storyMention ? '' : bubbleHtml}
+                        ${isSystemCard || msg.storyMention ? '' : `<button type="button" class="nova-dm-react-btn" title="${t('Реакция')}" aria-label="${t('Реакция')}"><i class="fa-regular fa-face-smile"></i></button>`}
                     </div>
+                    <div class="nova-msg-reactions">${renderMessageReactions(msg)}</div>
                     <div style="font-size: 11px; color: var(--nova-text-muted); margin-top: 4px; padding: 0 4px;">
-                        ${msg.time}
+                        ${escapeHtml(msg.time)}
                     </div>
                 </div>
             `;
             $messagesContainer.append(msgHtml);
             $messagesContainer.append(renderContextMarkers(msg));
+        });
+        if (dmTyping.has(thread.messages)) showDMTyping();
+        else if (thread.messages.at(-1)?.noReply && !isDMGenerating(thread)) {
+            $messagesContainer.append(`<div class="nova-dm-retry"><span>${t('Нет ответа')}</span><button type="button" class="nova-pill">${t('Повторить')}</button></div>`);
+            $messagesContainer.find('.nova-dm-retry button').on('click', () => retryDM(thread));
+        }
+
+        $messagesContainer.off('click', '.nova-story-quote').on('click', '.nova-story-quote', function() {
+            if ($messagesContainer.is('.delete-mode, .insert-mode')) return;
+            if (!storiesView.openStory(String($(this).data('story')))) toastr.info(t('Этой сторис уже нет.'));
         });
 
         $messagesContainer.off('click', '.nova-avatar-suggestion-photo, .nova-avatar-suggestion-view').on('click', '.nova-avatar-suggestion-photo, .nova-avatar-suggestion-view', function() {
@@ -4427,10 +4864,10 @@ import * as tavernExtensions from '../../../extensions.js';
             });
             if (!indices.length) return;
             try {
-                insertSelectedThreadMessages(index, indices);
+                insertSelectedThreadMessages(thread, indices);
             } catch (e) {
                 console.error('[NOVA] Selected transcript insert failed', e);
-                toastr.error(t('Не удалось вставить переписку:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось вставить переписку:') + ' ' + errorText(e));
             }
         });
 
@@ -4490,7 +4927,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 $('#nova-single-dm-delete-actions').hide();
                 $('#nova-single-dm-delete-mode-btn').removeClass('active');
 
-                openSingleDM(index);
+                openSingleDM(thread);
                 toastr.success(`${t('Удалено:')} ${label}.`);
             });
         });
@@ -4512,7 +4949,7 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-dm-stickers').off('click').on('click', e => {
             e.stopPropagation();
             closePlusMenu();
-            openStickerPicker(index, thread);
+            openStickerPicker(thread);
         });
 
         $('#nova-dm-transfer').off('click').on('click', async () => {
@@ -4545,9 +4982,9 @@ import * as tavernExtensions from '../../../extensions.js';
                 time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             });
             saveFeed();
-            openSingleDM(index);
+            openSingleDM(thread);
             // Без уведомления: перевод уже виден карточкой в самой переписке
-            generateDMResponse(index);
+            generateDMResponse(thread);
         });
 
         // Предложить фото на аватар — только личка: групповой "чей аватар" неоднозначен
@@ -4573,13 +5010,13 @@ import * as tavernExtensions from '../../../extensions.js';
                     time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 });
                 saveFeed();
-                openSingleDM(index);
+                openSingleDM(thread);
                 // Модель должна реально УВИДЕТЬ фото, а не просто узнать о нём — та же
                 // схема передачи, что и у обычной прикреплённой картинки
-                generateDMResponse(index, dataUrl);
+                generateDMResponse(thread, dataUrl);
             } catch (e) {
                 console.error('[NOVA] Не удалось предложить аватар', e);
-                toastr.error(t('Не удалось отправить фото:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось отправить фото:') + ' ' + errorText(e));
             }
         });
 
@@ -4609,13 +5046,13 @@ import * as tavernExtensions from '../../../extensions.js';
                     time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 });
                 saveFeed();
-                openSingleDM(index);
+                openSingleDM(thread);
                 // Та же схема, что у предложки аватара — модель должна реально
                 // УВИДЕТЬ картинку, чтобы реагировать на то, что на ней, а не абстрактно
-                generateDMResponse(index, dataUrl);
+                generateDMResponse(thread, dataUrl);
             } catch (e) {
                 console.error('[NOVA] Не удалось установить обои', e);
-                toastr.error(t('Не удалось установить обои:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось установить обои:') + ' ' + errorText(e));
             }
         });
 
@@ -4625,7 +5062,7 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-dm-set-theme').off('click').on('click', () => {
             closePlusMenu();
             if (thread.isGroup) return;
-            openThemePickerModal(index, thread);
+            openThemePickerModal(thread);
         });
 
         $('#nova-dm-attach').off('click').on('click', () => {
@@ -4635,8 +5072,9 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-dm-image-input').off('change').on('change', async function() {
             await attachPendingImage('dm', this.files?.[0], '#nova-dm-image-preview');
             this.value = '';
+            syncDMVoiceMode();
         });
-        $('#nova-dm-image-preview').off('click').on('click', '.nova-image-remove', () => clearPendingImage('dm'));
+        $('#nova-dm-image-preview').off('click').on('click', '.nova-image-remove', () => { clearPendingImage('dm'); syncDMVoiceMode(); });
 
         // Поле стало textarea (раньше было однострочным <input>, где перенос строки
         // физически не наберёшь) — растёт вместе с текстом, а не прячет лишние строки
@@ -4659,7 +5097,20 @@ import * as tavernExtensions from '../../../extensions.js';
 
             const lines = $('#nova-single-dm-reply-input').val().split('\n').map(l => l.trim()).filter(Boolean);
             const image = pendingImages.dm;
-            if (!lines.length && !image) return;
+            if (!lines.length && !image) return setDMVoiceMode(true);
+
+            if (dmVoiceMode) {
+                thread.messages.push({
+                    text: lines.join(' '), voice: true, sender: 'user',
+                    time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                });
+                $('#nova-single-dm-reply-input').val('').css('height', '');
+                dmVoiceMode = false;
+                saveFeed();
+                openSingleDM(thread);
+                generateDMResponse(thread);
+                return;
+            }
 
             // Команда ("/фото ...", "/музыка ...", "/плейлист ...") заменяет ОДНУ
             // свою строку карточкой, которую юзер физически не может собрать сам
@@ -4695,8 +5146,8 @@ import * as tavernExtensions from '../../../extensions.js';
                             : { text: line, sender: 'user', time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) });
                     });
                     saveFeed();
-                    openSingleDM(index);
-                    generateDMResponse(index, null, command);
+                    openSingleDM(thread);
+                    generateDMResponse(thread, null, command);
                     return;
                 }
             }
@@ -4711,7 +5162,7 @@ import * as tavernExtensions from '../../../extensions.js';
                     imageThumb = uploaded.thumbnail;
                 } catch (e) {
                     console.error('[NOVA] Не удалось загрузить изображение', e);
-                    toastr.error(t('Не удалось загрузить изображение:') + ' ' + (e.message || ''));
+                    toastr.error(t('Не удалось загрузить изображение:') + ' ' + errorText(e));
                     $btn.prop('disabled', false);
                     return;
                 }
@@ -4739,10 +5190,10 @@ import * as tavernExtensions from '../../../extensions.js';
                 });
             });
             saveFeed();
-            openSingleDM(index); // Re-render instantly
+            openSingleDM(thread); // Re-render instantly
 
             // Картинку отдаём модели один раз — она относится к первому сообщению серии
-            await generateDMResponse(index, image);
+            await generateDMResponse(thread, image);
         });
 
         $('#nova-view-new-dm-overlay').removeClass('active');
@@ -4751,6 +5202,7 @@ import * as tavernExtensions from '../../../extensions.js';
         // вернулись) — кнопка отправки должна отражать это состояние, а не быть
         // активной только потому, что вид перерисовался заново
         syncDMSendButton(thread);
+        syncDMVoiceMode();
 
         // Scroll to bottom
         setTimeout(() => {
@@ -4817,11 +5269,13 @@ import * as tavernExtensions from '../../../extensions.js';
         Object.entries(CONTEXT_KINDS).forEach(([name, kind]) => {
             if (present.has(name)) return;
             const hasFlag = feedPosts.some(p => p?.[kind.mark])
-                || dmThreads.some(t => t?.messages?.some(m => m?.[kind.mark]));
+                || dmThreads.some(t => t?.messages?.some(m => m?.[kind.mark]))
+                || stories.some(s => s[kind.mark]);
             if (!hasFlag) return;
 
             feedPosts.forEach(p => delete p[kind.mark]);
             dmThreads.forEach(t => t?.messages?.forEach(m => delete m[kind.mark]));
+            stories.forEach(s => delete s[kind.mark]);
             changed = true;
             console.log(`[NOVA] «${kind.title}» в чате больше нет — метки сняты.`);
         });
@@ -4881,8 +5335,10 @@ import * as tavernExtensions from '../../../extensions.js';
      * Единственная работа тут — вытащить причину из обёртки ST («API request failed»).
      */
     function describeApiError(error) {
-        return describeApiErrorCore(error, t('Провайдер не вернул текста ошибки — смотрите консоль Таверны.'));
+        return translateError(describeApiErrorCore(error, t('Провайдер не вернул текста ошибки — смотрите консоль Таверны.')), getUiLanguage());
     }
+
+    const errorText = e => translateError(e?.message || e || '', getUiLanguage());
 
     // ─── Стикеры ──────────────────────────────────────────────────────────────
     //
@@ -5109,9 +5565,9 @@ import * as tavernExtensions from '../../../extensions.js';
         `);
     }
 
-    function openStickerPicker(index, thread) {
+    function openStickerPicker(thread) {
         closeStickerPicker();
-        stickerPickerTarget = { index, thread };
+        stickerPickerTarget = { thread };
         const $picker = $('<div id="nova-dm-sticker-picker" class="nova-sticker-picker"></div>');
         $('#nova-single-dm-input-bar').append($picker);
         renderStickerPicker();
@@ -5124,7 +5580,7 @@ import * as tavernExtensions from '../../../extensions.js';
         $picker.on('click', '.nova-sticker-picker-item', function() {
             const pack = getUsableStickerPacks().find(p => p.id === stickerPickerPackId);
             const sticker = pack?.stickers.find(s => s.id === String($(this).attr('data-sticker')));
-            if (pack && sticker && stickerPickerTarget) sendUserSticker(stickerPickerTarget.index, stickerPickerTarget.thread, pack, sticker);
+            if (pack && sticker && stickerPickerTarget) sendUserSticker(stickerPickerTarget.thread, pack, sticker);
         });
         $picker.on('change', '.nova-sticker-enabled', function() {
             getStickerSettings().enabled = this.checked;
@@ -5154,7 +5610,7 @@ import * as tavernExtensions from '../../../extensions.js';
     }
 
     // Стикер уходит сразу, как в мессенджерах; набранный текст остаётся в поле
-    function sendUserSticker(index, thread, pack, sticker) {
+    function sendUserSticker(thread, pack, sticker) {
         if (isDMGenerating(thread)) {
             toastr.info(t('Дождитесь ответа — по этой переписке уже идёт генерация.'));
             return;
@@ -5167,8 +5623,8 @@ import * as tavernExtensions from '../../../extensions.js';
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         });
         saveFeed();
-        openSingleDM(index);
-        generateDMResponse(index);
+        openSingleDM(thread);
+        generateDMResponse(thread);
     }
 
     // ── Редактор пака: открывается поверх переписки ──
@@ -5305,7 +5761,7 @@ import * as tavernExtensions from '../../../extensions.js';
             toastr.success(`${t('Набор')} «${name}» ${t('сохранён')}`);
         } catch (e) {
             console.error('[NOVA] Не удалось сохранить стикерпак', e);
-            toastr.error(`${t('Не удалось сохранить набор:')} ${e.message || ''}`);
+            toastr.error(`${t('Не удалось сохранить набор:')} ${errorText(e)}`);
         } finally {
             $btn.prop('disabled', false).text(t('Сохранить'));
         }
@@ -5559,7 +6015,7 @@ import * as tavernExtensions from '../../../extensions.js';
 
     // Пикер тем — сетка превьюшек (свотч из фона темы + два кружка цветов пузырей),
     // та же оверлей-механика, что у модалки плейлиста (append/remove из #nova-backdrop).
-    function openThemePickerModal(index, thread) {
+    function openThemePickerModal(thread) {
         $('#nova-theme-picker-overlay').remove();
         const activeId = thread.theme || 'default';
         const tiles = NOVA_DM_THEMES.map(t => `
@@ -5589,12 +6045,12 @@ import * as tavernExtensions from '../../../extensions.js';
         $('.nova-theme-tile').on('click', function() {
             const themeId = $(this).data('theme-id');
             $('#nova-theme-picker-overlay').remove();
-            applyDMTheme(index, thread, themeId);
+            applyDMTheme(thread, themeId);
         });
     }
 
     /** Применяет тему, кладёт уведомление в переписку и зовёт персонажа отреагировать. */
-    function applyDMTheme(index, thread, themeId) {
+    function applyDMTheme(thread, themeId) {
         chatBridge.scheduleSync(false); // карточки SMS в чате — в цветах переписки
         if ((thread.theme || 'default') === themeId) return;
         thread.theme = themeId;
@@ -5605,10 +6061,10 @@ import * as tavernExtensions from '../../../extensions.js';
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         });
         saveFeed();
-        openSingleDM(index);
+        openSingleDM(thread);
         // Тут нечего показывать модели — не картинка, просто факт смены темы;
         // характер должен сам среагировать на её название/настроение из истории.
-        generateDMResponse(index);
+        generateDMResponse(thread);
     }
 
     /** Инструкция про решение по аватару — пусто, если в треде нет нерешённого предложения. */
@@ -5723,6 +6179,10 @@ import * as tavernExtensions from '../../../extensions.js';
             // Маркер должен дословно совпадать с тем, на который ссылается промпт ЛС
             lines.push(`${isUser ? ">>> PLAYER'S POST" : post.handle}: ${text.slice(0, 200)}${image}${extras}`);
         }
+        for (const story of stories.filter(s => isStoryAlive(s, rpClock))) {
+            const isUser = normHandle(story.handle) === normHandle(userHandle);
+            lines.push(`${isUser ? ">>> PLAYER'S STORY" : `${story.handle} (story)`}${story.friends ? ' (close friends only)' : ''}: ${describeStory(story, NovaPrompts.rp().chat)}`);
+        }
         return lines.join('\n');
     }
 
@@ -5752,7 +6212,7 @@ import * as tavernExtensions from '../../../extensions.js';
     const dmGenerationInFlight = new Set();
 
     function dmGenerationKey(thread) {
-        return normHandle(thread?.handle || '') || String(thread?.name || '');
+        return `${loadedFeedChatId}|` + (normHandle(thread?.handle || '') || String(thread?.name || ''));
     }
 
     function isDMGenerating(thread) {
@@ -5770,8 +6230,8 @@ import * as tavernExtensions from '../../../extensions.js';
      *   заход запущен командой (/фото, /музыка, /плейлист): модель сначала
      *   оформляет ЕГО сообщение нужным тегом, потом как обычно реагирует.
      */
-    async function generateDMResponse(index, imageDataUrl = null, userCommand = null) {
-        const thread = dmThreads[index];
+    async function generateDMResponse(ref, imageDataUrl = null, userCommand = null) {
+        const thread = resolveThread(ref);
         if (!thread) return;
 
         // Страховка для остальных точек входа (перевод, обои, аватарка, перегенерация):
@@ -5781,16 +6241,54 @@ import * as tavernExtensions from '../../../extensions.js';
         if (dmGenerationInFlight.has(key)) return;
         dmGenerationInFlight.add(key);
         syncDMSendButton(thread);
+        const hold = holdFeed();
+        thread.messages.forEach(m => delete m.noReply);
+        dmTyping.add(thread.messages);
         try {
-            await generateDMResponseInner(index, imageDataUrl, thread, userCommand);
+            await generateDMResponseInner(hold, imageDataUrl, thread, userCommand);
+        } catch (e) {
+            failDMResponse(e, hold, thread, userCommand);
         } finally {
+            dmTyping.delete(thread.messages);
             dmGenerationInFlight.delete(key);
+            hold.release();
             chatBridge.scheduleFlush();
             syncDMSendButton(thread);
+            // Кнопка «Повторить» ждала конца запроса
+            if (thread.messages.at(-1)?.noReply && hold.isOpen() && isViewingThread(thread)) openSingleDM(thread);
         }
     }
 
-    async function generateDMResponseInner(index, imageDataUrl, thread, userCommand = null) {
+    /**
+     * Запрос не прошёл. Простой текст возвращаем в поле ввода — его удобно поправить.
+     * Всё остальное (вложения, занятое поле, открыта другая переписка) остаётся
+     * в переписке с кнопкой «Повторить»: так ничего не теряется.
+     */
+    function failDMResponse(e, hold, thread, userCommand) {
+        console.error("[NOVA] DM generation failed", e);
+        toastr.error(t("Ошибка в DM:") + " " + describeApiError(e));
+        dmTyping.delete(thread.messages);
+
+        const count = countUnanswered(thread.messages);
+        const sent = thread.messages.slice(thread.messages.length - count);
+        const viewing = hold.isOpen() && isViewingThread(thread);
+        const $input = $('#nova-single-dm-reply-input');
+        const free = viewing && !String($input.val() || '').trim() && !pendingImages.dm;
+        const text = free ? textToRestore(sent, userCommand?.raw) : null;
+        if (text !== null) {
+            thread.messages.splice(-count);
+            $input.val(text);
+            dmVoiceMode = !!sent.at(-1).voice;
+        } else {
+            // Описание кадра писала бы модель — без неё рисуем по словам игрока
+            sent.forEach(settleImage);
+            if (count) sent.at(-1).noReply = true;
+        }
+        hold.save();
+        if (viewing) openSingleDM(thread);
+    }
+
+    async function generateDMResponseInner(hold, imageDataUrl, thread, userCommand = null) {
 
         // Своя картинка уходит непосредственно перед этим вызовом, но не обязательно
         // ПОСЛЕДНИМ сообщением треда — при серии из нескольких строк фото висит на
@@ -5818,7 +6316,7 @@ import * as tavernExtensions from '../../../extensions.js';
             }).join('\n');
 
             const chatContext = await getChatContext(thread);
-            prompt = NovaPrompts.generateGroupDMReply(profileInfo, messageHistory, chatContext, userInfo, thread.name, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm', thread.isGroup ? thread.participants : [thread.handle]) + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction + buildDMFreshness(thread));
+            prompt = NovaPrompts.generateGroupDMReply(profileInfo, messageHistory, chatContext, userInfo, thread.name, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm', thread.isGroup ? thread.participants : [thread.handle]) + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction + NovaPrompts.messageExtrasBlock(REACTIONS, !!thread.isGroup) + buildDMFreshness(thread));
         } else {
             const profile = activeProfiles.find(ap => ap.handle.toLowerCase() === thread.handle.toLowerCase());
             
@@ -5831,227 +6329,202 @@ import * as tavernExtensions from '../../../extensions.js';
             }).join('\n');
 
             const chatContext = await getChatContext(thread);
-            prompt = NovaPrompts.generateDMReply(profileInfo, messageHistory, chatContext, userInfo, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm', thread.isGroup ? thread.participants : [thread.handle]) + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction + buildDMFreshness(thread));
+            prompt = NovaPrompts.generateDMReply(profileInfo, messageHistory, chatContext, userInfo, !!imageDataUrl, buildFeedContextForDM(userProfile.handle), buildImageInstruction('dm') + buildRelationshipInstruction(userProfile.handle, 'dm', thread.isGroup ? thread.participants : [thread.handle]) + buildAvatarSuggestionInstruction(thread) + buildMusicInstruction() + buildUserCommandInstruction(userCommand) + stickerCtx.instruction + NovaPrompts.messageExtrasBlock(REACTIONS, !!thread.isGroup) + buildDMFreshness(thread));
         }
 
-        // Add a loading indicator in the thread
-        const $messagesContainer = $('#nova-single-dm-messages');
-        const $loader = $(`
-            <div id="nova-single-dm-loader" style="display: flex; flex-direction: column; align-items: flex-start; margin-bottom: 12px; align-self: flex-start;">
-                <div style="background: var(--nova-dm-other-bubble, var(--nova-surface-hover)); color: var(--nova-dm-other-text, var(--nova-text)); padding: 14px 18px; border-radius: 16px 16px 16px 4px; display: flex; align-items: center; gap: 8px;">
-                    <div class="nova-typing-dots">
-                        <div class="nova-typing-dot"></div>
-                        <div class="nova-typing-dot"></div>
-                        <div class="nova-typing-dot"></div>
-                    </div>
-                </div>
-            </div>
-        `);
-        $messagesContainer.append($loader);
-        $messagesContainer.scrollTop($messagesContainer[0].scrollHeight);
+        if (hold.isOpen() && isViewingThread(thread)) showDMTyping();
 
-        try {
-            // Листы стикеров — последними: промпт так и говорит модели, где они
-            const requestImages = [...(imageDataUrl ? [imageDataUrl] : []), ...stickerCtx.images];
-            const data = await callAIForJson(prompt, requestImages, d => d && (d.text || d.messages));
+        // Листы стикеров — последними: промпт так и говорит модели, где они
+        const requestImages = [...(imageDataUrl ? [imageDataUrl] : []), ...stickerCtx.images];
+        const data = await callAIForJson(prompt, requestImages, d => d && (d.text || d.messages || d.reaction || d.reactions));
 
-            $loader.remove();
+        dmTyping.delete(thread.messages);
 
-            // Кладём в то же поле, что читает кнопка «промпт» у сгенерированных фото —
-            // одна и та же кнопка показывает и промпт ИИ, и подпись собственного фото
-            const caption = String(data.image_caption || '').trim();
-            if (ownImageMsg && caption) ownImageMsg.imagePrompt = caption;
+        // Кладём в то же поле, что читает кнопка «промпт» у сгенерированных фото —
+        // одна и та же кнопка показывает и промпт ИИ, и подпись собственного фото
+        const caption = String(data.image_caption || '').trim();
+        if (ownImageMsg && caption) ownImageMsg.imagePrompt = caption;
 
-            // Фото по команде /фото: слот игрока уже лежит в треде со спиннером
-            // (buildUserCommandMessage), модель этим же ответом прислала для него
-            // "user_photo" — те же поля, что и в её собственном теге фото
-            // (imageInstructionBlock), просто отдельным объектом, а не <img>-тегом
-            // внутри текста: тут ему и вкладывать некуда, сообщение игрока уже своё.
-            const commandPhotoMsg = userCommand?.type === 'photo'
-                ? [...thread.messages].reverse().find(m => m.awaitingCommandPhoto)
-                : null;
-            if (commandPhotoMsg) {
-                delete commandPhotoMsg.awaitingCommandPhoto;
-                const userPhoto = (data.user_photo && typeof data.user_photo === 'object') ? data.user_photo : {};
-                // Промпта нет — рисуем по описанию самого игрока, оно хуже как
-                // промпт для генератора, но лучше, чем не сгенерировать вообще
-                commandPhotoMsg.image_prompt = String(userPhoto.prompt || '').trim() || userCommand.description;
-                commandPhotoMsg.image_opts = {
-                    aspect_ratio: String(userPhoto.aspect_ratio || '').trim(),
-                    image_size: String(userPhoto.image_size || '').trim(),
-                    style: String(userPhoto.style || '').trim(),
-                };
+        // Фото по команде /фото: слот игрока уже лежит в треде со спиннером
+        // (buildUserCommandMessage), модель этим же ответом прислала для него
+        // "user_photo" — те же поля, что и в её собственном теге фото
+        // (imageInstructionBlock), просто отдельным объектом, а не <img>-тегом
+        // внутри текста: тут ему и вкладывать некуда, сообщение игрока уже своё.
+        const commandPhotoMsg = userCommand?.type === 'photo'
+            ? [...thread.messages].reverse().find(m => m.awaitingCommandPhoto)
+            : null;
+        if (commandPhotoMsg) {
+            delete commandPhotoMsg.awaitingCommandPhoto;
+            const userPhoto = (data.user_photo && typeof data.user_photo === 'object') ? data.user_photo : {};
+            // Промпта нет — рисуем по описанию самого игрока, оно хуже как
+            // промпт для генератора, но лучше, чем не сгенерировать вообще
+            commandPhotoMsg.image_prompt = String(userPhoto.prompt || '').trim() || userCommand.description;
+            commandPhotoMsg.image_opts = {
+                aspect_ratio: String(userPhoto.aspect_ratio || '').trim(),
+                image_size: String(userPhoto.image_size || '').trim(),
+                style: String(userPhoto.style || '').trim(),
+            };
+        }
+
+        // /музыка и /плейлист: карточка уже видна с тем, что игрок ввёл дословно —
+        // подменяем названия на нормализованные модель ("user_tracks"), если она
+        // их прислала. Считаем совпадением только ТОЧНО то же число строк: если
+        // модель вернула больше/меньше, чем было треков, доверять порядку нельзя —
+        // остаётся то, что ввёл игрок, целым и невредимым.
+        const commandMusicMsg = (userCommand && userCommand.type !== 'photo')
+            ? [...thread.messages].reverse().find(m => m.awaitingTrackCorrection)
+            : null;
+        if (commandMusicMsg) {
+            delete commandMusicMsg.awaitingTrackCorrection;
+            const corrected = Array.isArray(data.user_tracks)
+                ? data.user_tracks.map(t => String(t || '').trim()).filter(Boolean)
+                : [];
+            if (corrected.length === commandMusicMsg.musicShare.tracks.length) {
+                commandMusicMsg.musicShare.tracks = corrected;
+            }
+            recordSharedTracks(commandMusicMsg.musicShare.tracks);
+        }
+
+        const reacted = applyModelReactions(thread.messages, data, handle => {
+            if (!thread.isGroup) return { handle: thread.handle, name: thread.name };
+            const author = handle && resolveAuthorProfile(handle, activeProfiles);
+            return author && !author.isUser && (thread.participants || []).some(h => normHandle(h) === normHandle(author.handle)) ? author : null;
+        });
+
+        let newMessages = data.messages ? data.messages : [data.text];
+        // Считаем реально добавленные: часть ответов модели отсеивается как пустая,
+        // и по длине исходного массива потом не найти, что именно легло в тред
+        const addedMessages = [];
+
+        newMessages.forEach(msgItem => {
+            if (!msgItem) return;
+
+            let text = '';
+            let senderName = thread.name;
+            let senderHandle = thread.handle;
+
+            if (thread.isGroup && typeof msgItem === 'object') {
+                // Find actual profile from active profiles based on handle (регистр/@ не важны)
+                let rawHandle = msgItem.sender_handle ?? msgItem.author_handle;
+                // Хэндл самой беседы вместо участника — берём первого из состава
+                if (rawHandle && normHandle(rawHandle) === normHandle(thread.handle)) {
+                    rawHandle = (thread.participants || [])[0] || rawHandle;
+                }
+                const p = resolveAuthorProfile(rawHandle, activeProfiles, msgItem.sender_name);
+                senderHandle = p.handle;
+                senderName = p.name;
+                text = stripInlineSenderPrefix(msgItem.text, p.handle);
+            } else if (typeof msgItem === 'object') {
+                text = msgItem.text;
+            } else {
+                text = msgItem;
             }
 
-            // /музыка и /плейлист: карточка уже видна с тем, что игрок ввёл дословно —
-            // подменяем названия на нормализованные модель ("user_tracks"), если она
-            // их прислала. Считаем совпадением только ТОЧНО то же число строк: если
-            // модель вернула больше/меньше, чем было треков, доверять порядку нельзя —
-            // остаётся то, что ввёл игрок, целым и невредимым.
-            const commandMusicMsg = (userCommand && userCommand.type !== 'photo')
-                ? [...thread.messages].reverse().find(m => m.awaitingTrackCorrection)
-                : null;
-            if (commandMusicMsg) {
-                delete commandMusicMsg.awaitingTrackCorrection;
-                const corrected = Array.isArray(data.user_tracks)
-                    ? data.user_tracks.map(t => String(t || '').trim()).filter(Boolean)
-                    : [];
-                if (corrected.length === commandMusicMsg.musicShare.tracks.length) {
-                    commandMusicMsg.musicShare.tracks = corrected;
-                }
-                recordSharedTracks(commandMusicMsg.musicShare.tracks);
-            }
+            // Персонаж может прислать перевод вместо/вместе с текстом
+            const transferAmount = Math.round(Number(msgItem?.transfer?.amount ?? msgItem?.transfer));
+            const hasTransfer = Number.isFinite(transferAmount) && transferAmount > 0;
+            // Фото по команде юзера ("image_prompt" полем, не тегом в тексте — см.
+            // "Equivalent alternative" в imageInstructionBlock) может прийти с пустым
+            // "text" — это ожидаемо для одиночного фото. Раньше пустой text без
+            // перевода отбрасывал сообщение целиком, теряя это самое фото.
+            const hasImagePrompt = typeof msgItem === 'object' && !!String(msgItem.image_prompt || '').trim();
+            // Неизвестное имя или выключенные стикеры — поле просто игнорируется
+            const sticker = typeof msgItem === 'object' ? resolveStickerByName(msgItem.sticker) : null;
 
-            let newMessages = data.messages ? data.messages : [data.text];
-            // Считаем реально добавленные: часть ответов модели отсеивается как пустая,
-            // и по длине исходного массива потом не найти, что именно легло в тред
-            const addedMessages = [];
+            if (!text && !hasTransfer && !hasImagePrompt && !sticker) return;
 
-            newMessages.forEach(msgItem => {
-                if (!msgItem) return;
-
-                let text = '';
-                let senderName = thread.name;
-                let senderHandle = thread.handle;
-
-                if (thread.isGroup && typeof msgItem === 'object') {
-                    // Find actual profile from active profiles based on handle (регистр/@ не важны)
-                    let rawHandle = msgItem.sender_handle ?? msgItem.author_handle;
-                    // Хэндл самой беседы вместо участника — берём первого из состава
-                    if (rawHandle && normHandle(rawHandle) === normHandle(thread.handle)) {
-                        rawHandle = (thread.participants || [])[0] || rawHandle;
-                    }
-                    const p = resolveAuthorProfile(rawHandle, activeProfiles, msgItem.sender_name);
-                    senderHandle = p.handle;
-                    senderName = p.name;
-                    text = stripInlineSenderPrefix(msgItem.text, p.handle);
-                } else if (typeof msgItem === 'object') {
-                    text = msgItem.text;
-                } else {
-                    text = msgItem;
-                }
-
-                // Персонаж может прислать перевод вместо/вместе с текстом
-                const transferAmount = Math.round(Number(msgItem?.transfer?.amount ?? msgItem?.transfer));
-                const hasTransfer = Number.isFinite(transferAmount) && transferAmount > 0;
-                // Фото по команде юзера ("image_prompt" полем, не тегом в тексте — см.
-                // "Equivalent alternative" в imageInstructionBlock) может прийти с пустым
-                // "text" — это ожидаемо для одиночного фото. Раньше пустой text без
-                // перевода отбрасывал сообщение целиком, теряя это самое фото.
-                const hasImagePrompt = typeof msgItem === 'object' && !!String(msgItem.image_prompt || '').trim();
-                // Неизвестное имя или выключенные стикеры — поле просто игнорируется
-                const sticker = typeof msgItem === 'object' ? resolveStickerByName(msgItem.sticker) : null;
-
-                if (!text && !hasTransfer && !hasImagePrompt && !sticker) return;
-
-                const pushSticker = () => {
-                    if (!sticker) return;
-                    const stickerMsg = {
-                        text: '',
-                        sticker,
-                        sender: 'npc',
-                        sender_name: senderName,
-                        sender_handle: senderHandle,
-                        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                    };
-                    thread.messages.push(stickerMsg);
-                    addedMessages.push(stickerMsg);
-                };
-                // Стикер без текста — сообщение целиком; с текстом — отдельным следом за ним
-                if (!text && !hasTransfer && !hasImagePrompt) {
-                    pushSticker();
-                    return;
-                }
-
-                const transferCurrency = resolveTransferCurrency(msgItem?.transfer?.currency, thread);
-
-                const added = {
-                    text: text,
-                    transfer: hasTransfer ? {
-                        amount: transferAmount,
-                        currency: transferCurrency,
-                        note: String(msgItem?.transfer?.note || '').trim(),
-                    } : undefined,
+            const pushSticker = () => {
+                if (!sticker) return;
+                const stickerMsg = {
+                    text: '',
+                    sticker,
                     sender: 'npc',
                     sender_name: senderName,
                     sender_handle: senderHandle,
-                    // Описание фото от модели — картинку дорисовываем ниже, когда
-                    // весь пакет сообщений уже разобран
-                    image_prompt: typeof msgItem === 'object' ? msgItem.image_prompt : undefined,
-                    time: new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})
+                    time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 };
-                thread.messages.push(added);
-                addedMessages.push(added);
+                thread.messages.push(stickerMsg);
+                addedMessages.push(stickerMsg);
+            };
+            // Стикер без текста — сообщение целиком; с текстом — отдельным следом за ним
+            if (!text && !hasTransfer && !hasImagePrompt) {
                 pushSticker();
-
-                // Про перевод не уведомляем: карточка в переписке и так его показывает
-            });
-
-            // Тег вырезаем всегда, даже если генерация выключена или бюджет исчерпан —
-            // см. комментарий у аналогичного места в generateFeed
-            addedMessages.forEach(absorbImageTag);
-            addedMessages.forEach(absorbRelationshipTag);
-            addedMessages.forEach(absorbMusicTag);
-            addedMessages.forEach(m => absorbAvatarDecision(m, thread));
-
-            // Отсеиваем те, кому нельзя картинки, и вычисляем, кто реально получит
-            // фото в этом заходе — ДО рендера, чтобы у них сразу стоял спиннер, а не
-            // пустое место, которое через секунду дёрнется. Фото игрока по команде
-            // /фото лежит не в addedMessages (оно попало в тред ещё до запроса), но
-            // рисуется тем же конвейером — добавляем его сюда явно и первым.
-            const photoTargets = [
-                ...(commandPhotoMsg ? [commandPhotoMsg] : []),
-                ...addedMessages.filter(m => canAttachPhoto(m.sender_handle || m.handle || '')),
-            ];
-            const imageTargets = getImageGenTargets(photoTargets);
-            imageTargets.forEach(m => { m.imagePending = true; });
-            addedMessages.forEach(m => { if (!imageTargets.includes(m)) delete m.image_prompt; });
-
-            // Текст показываем сразу, не дожидаясь картинок: пользователь читает
-            // ответ, пока фото ещё генерируются на своих местах.
-            saveFeed();
-            const isViewingThread = () => $('#nova-view-single-dm').hasClass('active') && $('#nova-view-single-dm').attr('data-thread-handle') === thread.handle;
-            const renderThread = () => { if (isViewingThread()) openSingleDM(index); else renderDMs(); };
-
-            if (isViewingThread()) {
-                openSingleDM(index);
-            } else {
-                thread.unread += newMessages.length;
-                updateUnreadBadge();
-                renderDMs();
-                toastr.success(`${t('Новое сообщение от')} ${thread.name}!`);
+                return;
             }
 
-            if (imageTargets.length) {
-                await attachGeneratedImages(photoTargets, () => {
-                    saveFeed();
-                    renderThread();
-                });
-            }
+            const transferCurrency = resolveTransferCurrency(msgItem?.transfer?.currency, thread);
 
-        } catch (e) {
-            console.error("[NOVA] DM generation failed", e);
-            toastr.error(t("Ошибка в DM:") + " " + describeApiError(e));
-            $loader.remove();
+            const added = {
+                text: text,
+                transfer: hasTransfer ? {
+                    amount: transferAmount,
+                    currency: transferCurrency,
+                    note: String(msgItem?.transfer?.note || '').trim(),
+                } : undefined,
+                sender: 'npc',
+                sender_name: senderName,
+                sender_handle: senderHandle,
+                // Описание фото от модели — картинку дорисовываем ниже, когда
+                // весь пакет сообщений уже разобран
+                image_prompt: typeof msgItem === 'object' ? msgItem.image_prompt : undefined,
+                voice: (typeof msgItem === 'object' && msgItem.voice === true) || undefined,
+                time: new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})
+            };
+            thread.messages.push(added);
+            addedMessages.push(added);
+            pushSticker();
 
-            // Несколько строк уходят ОДНИМ запросом (см. #nova-single-dm-reply-btn) —
-            // при ошибке в поле ввода нужно вернуть ВСЕ строки неудавшейся отправки,
-            // а не только последнюю, и убрать из треда весь батч целиком, а не одно
-            // сообщение (иначе остальные строки повисают в треде без ответа). Строка
-            // с командой текста не содержит (карточка или пустой слот под фото) —
-            // для неё берём исходный ввод из userCommand.raw, а не m.text.
-            const restoredLines = [];
-            while (thread.messages.length && thread.messages[thread.messages.length - 1].sender === 'user') {
-                const m = thread.messages.pop();
-                restoredLines.unshift((m.awaitingCommandPhoto || m.musicShare) ? (userCommand?.raw || '') : String(m.text || ''));
-            }
-            if (restoredLines.length) {
-                $('#nova-single-dm-reply-input').val(restoredLines.join('\n'));
-                saveFeed();
-                if ($('#nova-view-single-dm').hasClass('active') && $('#nova-view-single-dm').attr('data-thread-handle') === thread.handle) {
-                    openSingleDM(index);
-                }
-            }
+            // Про перевод не уведомляем: карточка в переписке и так его показывает
+        });
+
+        // Тег вырезаем всегда, даже если генерация выключена или бюджет исчерпан —
+        // см. комментарий у аналогичного места в generateFeed
+        addedMessages.forEach(absorbImageTag);
+        addedMessages.forEach(m => absorbRelationshipTag(m, hold.chatId));
+        addedMessages.forEach(absorbMusicTag);
+        addedMessages.forEach(m => absorbAvatarDecision(m, thread));
+        // Голосовое — только голос: с фото, переводом или треком остаётся обычным сообщением
+        addedMessages.forEach(m => { if (m.voice && (m.image_prompt || m.transfer || m.musicShare || !m.text)) delete m.voice; });
+
+        // Отсеиваем те, кому нельзя картинки, и вычисляем, кто реально получит
+        // фото в этом заходе — ДО рендера, чтобы у них сразу стоял спиннер, а не
+        // пустое место, которое через секунду дёрнется. Фото игрока по команде
+        // /фото лежит не в addedMessages (оно попало в тред ещё до запроса), но
+        // рисуется тем же конвейером — добавляем его сюда явно и первым.
+        const photoTargets = [
+            ...(commandPhotoMsg ? [commandPhotoMsg] : []),
+            ...addedMessages.filter(m => canAttachPhoto(m.sender_handle || m.handle || '')),
+        ];
+        const imageTargets = getImageGenTargets(photoTargets);
+        imageTargets.forEach(m => { m.imagePending = true; });
+        addedMessages.forEach(m => { if (!imageTargets.includes(m)) delete m.image_prompt; });
+
+        // Текст показываем сразу, не дожидаясь картинок: пользователь читает
+        // ответ, пока фото ещё генерируются на своих местах.
+        // Чат уже другой: сверка с чатом ролевой эти сообщения не увидит — помечаем сами
+        if (!hold.isOpen() && getChatBridgeSettings().out) addedMessages.forEach(m => { m.toChat = 1; });
+        hold.save();
+        const viewing = () => hold.isOpen() && isViewingThread(thread);
+        const renderThread = () => {
+            if (viewing()) openSingleDM(thread);
+            else if (hold.isOpen()) renderDMs();
+        };
+
+        if (viewing()) {
+            openSingleDM(thread);
+        } else {
+            thread.unread += addedMessages.length;
+            updateUnreadBadge();
+            renderDMs();
+            if (addedMessages.length) toastr.success(`${t('Новое сообщение от')} ${thread.name}!`);
+            else reacted.forEach(r => toastr.info(`${r.name}: ${r.e}`));
+        }
+
+        if (imageTargets.length) {
+            await attachGeneratedImages(photoTargets, () => {
+                hold.save();
+                renderThread();
+            }, hold);
         }
     }
 
@@ -6070,6 +6543,10 @@ import * as tavernExtensions from '../../../extensions.js';
                 const replyText = String(reply?.text || '').replace(/\s+/g, ' ').trim();
                 if (replyText) lines.push(`  ${reply.handle}: ${replyText.slice(0, 100)}`);
             }
+        }
+        const user = normHandle(getUser().handle);
+        for (const story of stories.filter(s => isStoryAlive(s, rpClock) && normHandle(s.handle) !== user)) {
+            lines.push(`${story.handle} (story): ${describeStory(story, NovaPrompts.rp().chat)}`);
         }
         return lines.join('\n');
     }
@@ -6101,18 +6578,53 @@ import * as tavernExtensions from '../../../extensions.js';
         }
     }
 
+    // Чаты, в которых сейчас обновляется лента. Раньше замком служил сам значок загрузки,
+    // а он пропадал при любой перерисовке — и запускался второй запрос
+    const feedGenerating = new Set();
+    const isFeedGenerating = () => feedGenerating.has(loadedFeedChatId);
+
+    function showFeedLoader() {
+        $('#nova-feed-loader').remove();
+        $('#nova-feed-container').prepend(`<div id="nova-feed-loader" class="nova-loading" style="padding: 16px; border-bottom: 1px solid var(--nova-border); display: flex; justify-content: center; gap: 12px; align-items: center;"><i class="fa-solid fa-spinner fa-spin nova-spinner" style="font-size: 20px; color: var(--nova-accent);"></i><span style="color: var(--nova-text-muted);">${t('Генерация ленты...')}</span></div>`);
+    }
+
+    /** @param {(hold: object) => void} [attachment.onFail] что сделать при ошибке вместо возврата поста в окно */
     async function generateFeed(userPostText = null, attachment = {}) {
-        const { photo = null, imageDataUrl = '', music = null, poll = null } = attachment || {};
+        if (isFeedGenerating()) return;
+        const hold = holdFeed();
+        const key = hold.chatId;
+        let placed = false;
+        const finish = () => {
+            feedGenerating.delete(key);
+            if (!isFeedGenerating()) $('#nova-feed-loader').remove();
+        };
+        feedGenerating.add(key);
+        showFeedLoader();
+        try {
+            await generateFeedInner(userPostText, attachment || {}, hold, () => { placed = true; finish(); });
+        } catch (e) {
+            console.error("[NOVA] AI processing failed", e);
+            toastr.error(t("Ошибка генерации:") + " " + describeApiError(e));
+            // Пост не ушёл — возвращаем его в окно вместе с вложениями
+            const { onFail, photo = null, music = null, poll = null } = attachment || {};
+            if (placed) console.warn('[NOVA] Посты уже в ленте, возвращать нечего');
+            else if (onFail) onFail(hold);
+            else if (userPostText || photo || music || poll) postComposer?.restore({ text: userPostText || '', photo, music, poll });
+            if (hold.isOpen()) renderFeed();
+        } finally {
+            finish();
+            hold.release();
+        }
+    }
+
+    async function generateFeedInner(userPostText, attachment, hold, finish) {
+        const { photo = null, imageDataUrl = '', music = null, poll = null } = attachment;
         const hasUserPost = !!(userPostText || photo || music || poll);
-        const $container = $('#nova-feed-container');
-        if ($('#nova-feed-loader').length) return; // Prevent multiple clicks
-        const $loader = $(`<div id="nova-feed-loader" class="nova-loading" style="padding: 16px; border-bottom: 1px solid var(--nova-border); display: flex; justify-content: center; gap: 12px; align-items: center;"><i class="fa-solid fa-spinner fa-spin nova-spinner" style="font-size: 20px; color: var(--nova-accent);"></i><span style="color: var(--nova-text-muted);">${t('Генерация ленты...')}</span></div>`);
-        $container.prepend($loader);
 
         const activeProfiles = getActiveProfiles();
         if (activeProfiles.length === 0) {
             toastr.warning(t("Нет активных профилей для генерации постов."));
-            $loader.remove();
+            attachment.onFail?.(hold);
             return;
         }
 
@@ -6139,217 +6651,229 @@ import * as tavernExtensions from '../../../extensions.js';
         // «Перегенерировать»), а не обычное обновление ленты вперемешку с чужими темами —
         // строгий фильтр релевантности тут только душит тег, который и так уместен почти всегда
         const relTarget = hasUserPost ? 'feed-reaction' : 'feed';
-        const prompt = NovaPrompts.generateFeed(profilesInfo, chatContext, userPostText, userHandle, recentDMsContext, recentPostsContext, !!photo, buildImageInstruction('feed') + buildRelationshipInstruction(userHandle, relTarget) + buildMusicInstruction() + buildFeedFreshness(userHandle, relTarget), { music, poll });
+        const { own: ownStories, images: storyImages, notes: storyNotes } = await collectOwnStories(userHandle, imageDataUrl ? 1 : 0);
+        const storiesInfo = {
+            canDraw: getImageBudget() > 0,
+            allowedHandles: getImageSettings().photo_blocked?.length ? getPhotoAllowedProfiles().map(p => p.handle).join(', ') : '',
+            own: storyNotes,
+        };
+        const prompt = NovaPrompts.generateFeed(profilesInfo, chatContext, userPostText, userHandle, recentDMsContext, recentPostsContext, !!photo, buildImageInstruction('feed') + buildRelationshipInstruction(userHandle, relTarget) + buildMusicInstruction() + buildFeedFreshness(userHandle, relTarget), { music, poll, stories: storiesInfo });
 
-        try {
-            const startedIn = loadedFeedChatId;
-            const data = await callAIForJson(prompt, imageDataUrl ? [imageDataUrl] : [], d => d && d.posts);
-            // Пока модель писала, открыли другой чат — его ленту чужими постами не трогаем
-            if (loadedFeedChatId !== startedIn) throw new Error(t('чат сменился, посты не добавлены'));
+        const data = await callAIForJson(prompt, [...(imageDataUrl ? [imageDataUrl] : []), ...storyImages], d => d && d.posts);
+        // Пока модель писала, открыли другой чат — его ленту чужими постами не трогаем
+        if (!hold.isOpen()) throw new Error(t('чат сменился, посты не добавлены'));
 
-            const batchId = Date.now();
+        const batchId = Date.now();
 
-            // Двигаем виртуальные часы РП. Сколько прошло — говорит модель, глядя на сцену;
-            // если не сказала, считаем, что прошёл час: лучше, чем вечные «15 минут назад».
-            const elapsed = Number(data.elapsed_minutes);
-            rpClock += Number.isFinite(elapsed) && elapsed >= 0 ? Math.min(elapsed, 60 * 24 * 30) : 60;
+        // Двигаем виртуальные часы РП. Сколько прошло — говорит модель, глядя на сцену;
+        // если не сказала, считаем, что прошёл час: лучше, чем вечные «15 минут назад».
+        const elapsed = Number(data.elapsed_minutes);
+        rpClock += Number.isFinite(elapsed) && elapsed >= 0 ? Math.min(elapsed, 60 * 24 * 30) : 60;
 
-            const rawPosts = data.posts.filter(p => p && typeof p === 'object');
-            const newPosts = rawPosts.map(p => {
-                const profile = resolveAuthorProfile(p.author_handle ?? p.authorHandle ?? p.handle, activeProfiles, p.name);
-                const replies = mapRepliesRecursive(p.replies, activeProfiles);
+        const rawPosts = data.posts.filter(p => p && typeof p === 'object');
+        const newPosts = rawPosts.map(p => {
+            const profile = resolveAuthorProfile(p.author_handle ?? p.authorHandle ?? p.handle, activeProfiles, p.name);
+            const replies = mapRepliesRecursive(p.replies, activeProfiles);
 
-                return {
-                    ...pickModelItemFields(p),
-                    handle: profile.handle,
-                    name: profile.name,
-                    avatar: profile.avatar || '',
-                    color: profile.color || '#333',
-                    text: p.text || '',
-                    replies: replies,
-                    batchId: batchId,
-                    // Модель видит в контексте чата картинки от других расширений и
-                    // возвращает поле image с чужим путём. Спред тащил его в пост,
-                    // и в ленте появлялось фото из ролеплея. Ставить image имеет
-                    // право только код — после того, как реально что-то нарисовал
-                    image: undefined,
-                    // «15м» из ответа — это возраст ВНУТРИ пачки, отсчитываем его от текущих часов
-                    rpMinutes: rpClock - parseRelativeTime(p.time),
-                };
-            });
-
-            // Пост игрока модель возвращает первым — вложения прикрепляем к нему
-            if (hasUserPost) {
-                let ownIndex = newPosts.findIndex(p => normHandle(p.handle) === normHandle(userHandle));
-                if (ownIndex === -1) {
-                    // Модель забыла его вернуть — восстанавливаем сами, иначе пост пропал бы
-                    const profile = resolveAuthorProfile(userHandle, activeProfiles);
-                    rawPosts.unshift({});
-                    newPosts.unshift({
-                        text: '', likes: 0, retweets: 0, handle: profile.handle, name: profile.name,
-                        avatar: profile.avatar || '', color: profile.color || '#333', replies: [], batchId, rpMinutes: rpClock,
-                    });
-                    ownIndex = 0;
-                }
-                const ownPost = newPosts[ownIndex];
-                // Текст — ровно тот, что написал игрок, а не пересказ модели
-                ownPost.text = userPostText || '';
-                ownPost.rpMinutes = rpClock;
-                if (poll) ownPost.poll = applyPollVotes(poll, rawPosts[ownIndex].poll_votes);
-                if (music) {
-                    ownPost.musicShare = music;
-                    recordSharedTracks(music.tracks);
-                }
-                if (photo) {
-                    Object.assign(ownPost, photo);
-                    // Модель уже смотрела на фото, отвечая на пост — просили описание
-                    // в том же ответе. Кладём в то же поле, что показывает кнопка
-                    // «промпт» у сгенерированных картинок: одна кнопка на все фото.
-                    const caption = String(ownPost.image_caption || '').trim();
-                    if (photo.userPhoto && caption) ownPost.imagePrompt = caption;
-                }
-                delete ownPost.image_caption;
-            }
-
-            // Фото от персонажей. Пост игрока пропускаем: его картинку выбирает он сам.
-            const allPostsFlat = [];
-            const collectAll = (list) => {
-                (list || []).forEach(p => {
-                    allPostsFlat.push(p);
-                    if (p.replies) collectAll(p.replies);
-                });
+            return {
+                ...pickModelItemFields(p),
+                handle: profile.handle,
+                name: profile.name,
+                avatar: profile.avatar || '',
+                color: profile.color || '#333',
+                text: p.text || '',
+                replies: replies,
+                batchId: batchId,
+                // Модель видит в контексте чата картинки от других расширений и
+                // возвращает поле image с чужим путём. Спред тащил его в пост,
+                // и в ленте появлялось фото из ролеплея. Ставить image имеет
+                // право только код — после того, как реально что-то нарисовал
+                image: undefined,
+                // «15м» из ответа — это возраст ВНУТРИ пачки, отсчитываем его от текущих часов
+                rpMinutes: rpClock - parseRelativeTime(p.time),
             };
-            collectAll(newPosts);
+        });
 
-            // Тег вырезаем из текста ВСЕГДА, а не только когда генерация включена и есть
-            // бюджет: иначе при выключенной фиче или превышенном лимите сырой
-            // <img data-iig-instruction=...> остаётся в посте — виден в подписи и, что хуже,
-            // уезжает в скрытый саммари чата, где его подхватит sillyimages и нарисует
-            // дубль прямо в ролеплее
-            allPostsFlat.forEach(absorbImageTag);
-            allPostsFlat.forEach(absorbRelationshipTag);
-            allPostsFlat.forEach(absorbMusicTag);
-
-            const photoTargets = allPostsFlat.filter(p => normHandle(p.handle || p.author_handle) !== normHandle(userHandle));
-
-            // Кто из них реально получит картинку в этом заходе — вычисляем ДО вставки
-            // в ленту, чтобы на первом же рендере у них сразу стоял спиннер, а не
-            // пустое место, которое через секунду дёрнется.
-            const imageTargets = getImageGenTargets(photoTargets);
-            imageTargets.forEach(item => { item.imagePending = true; });
-            // Кому фото не досталось — за лимитом, заблокирован, или это пост самого
-            // игрока (его картинку он выбирает сам): служебное поле им не нужно,
-            // иначе оно зависает в сохранённом объекте навсегда
-            allPostsFlat.forEach(p => { if (!imageTargets.includes(p)) delete p.image_prompt; });
-
-            // Текст показываем сразу, не дожидаясь картинок: пользователь читает ленту,
-            // пока фото ещё генерируются на её местах.
-            // Свежие сверху — по времени поста, а не по порядку в ответе модели
-            newPosts.sort((a, b) => b.rpMinutes - a.rpMinutes);
-            feedPosts = [...newPosts, ...feedPosts];
-            saveFeed();
-            renderFeed();
-            $loader.remove();
-
-            if (data.dm && data.dm.author_handle && data.dm.text) {
-                // Модель может адресовать сообщение в существующую групповую беседу —
-                // тогда автор и тред это РАЗНЫЕ сущности, и отправителя надо сохранить отдельно.
-                // Хэндл группы иногда приезжает прямо в author_handle, поэтому ищем и по нему.
-                const groupHandle = data.dm.group_handle || data.dm.thread_handle || data.dm.author_handle;
-                let thread = dmThreads.find(t => t.isGroup && normHandle(t.handle) === normHandle(groupHandle));
-
-                // Автор — участник группы, а не сама беседа. Иначе отправителем показывался «@group_xxxx».
-                let authorHandle = data.dm.author_handle;
-                if (thread && normHandle(authorHandle) === normHandle(thread.handle)) {
-                    authorHandle = (thread.participants || [])[0] || authorHandle;
-                }
-                const profile = resolveAuthorProfile(authorHandle, activeProfiles, data.dm.name);
-
-                if (!thread) thread = dmThreads.find(t => !t.isGroup && normHandle(t.handle) === normHandle(profile.handle));
-
-                // Личная переписка — разговор РОВНО ДВОИХ: игрока и владельца треда.
-                // Модель регулярно присылает сюда болтовню персонажей МЕЖДУ СОБОЙ
-                // («[@kid]: ты видел? [@bepo]: ага»), и раньше это раскладывалось в
-                // личку игрока от чужого имени: ему приходило то, что адресовано не ему.
-                // В группе третий голос законен — там участников много, режем только
-                // один на один. Тред при этом ещё НЕ создан и не поднят наверх: если
-                // после отсева писать нечего, список сообщений не должен даже дрогнуть.
-                const ownerHandle = thread ? thread.handle : profile.handle;
-                const isGroupThread = !!thread?.isGroup;
-
-                // В одном text может лежать целая перепалка с пометками [@handle] —
-                // раскладываем её на отдельные сообщения от нужных участников
-                const chunks = splitMultiSpeakerText(data.dm.text).map(chunk => {
-                    const chunkProfile = chunk.handle
-                        ? resolveAuthorProfile(chunk.handle, activeProfiles, null)
-                        : profile;
-                    if (!isGroupThread && normHandle(chunkProfile.handle) !== normHandle(ownerHandle)) {
-                        console.warn('[NOVA] В личный тред', ownerHandle, 'пришла реплика от', chunkProfile.handle, '— это разговор персонажей между собой, пропускаем');
-                        return null;
-                    }
-                    const text = stripInlineSenderPrefix(chunk.text, chunkProfile.handle);
-                    return text ? { profile: chunkProfile, text } : null;
-                }).filter(Boolean);
-
-                if (chunks.length) {
-                    if (!thread) {
-                        thread = {
-                            name: profile.name,
-                            handle: profile.handle,
-                            avatar: profile.avatar,
-                            color: profile.color,
-                            unread: 0,
-                            messages: []
-                        };
-                        dmThreads.unshift(thread);
-                    } else {
-                        dmThreads = dmThreads.filter(t => t !== thread);
-                        dmThreads.unshift(thread);
-                    }
-
-                    chunks.forEach(({ profile: chunkProfile, text }) => {
-                        thread.messages.push({
-                            // Имя и хэндл автора обязательны: в группе подпись берётся именно отсюда,
-                            // а без них рендер показывал служебное «npc»
-                            text,
-                            sender: 'npc',
-                            sender_name: chunkProfile.name,
-                            sender_handle: chunkProfile.handle,
-                            time: new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})
-                        });
-                        thread.unread += 1;
-                    });
-
-                    toastr.success(`${t('Новое сообщение от')} ${profile.name}${thread.isGroup ? ` ${t('в')} «${thread.name}»` : ''}!`);
-                    updateUnreadBadge();
-                }
-            }
-
-            saveFeed();
-            renderDMs();
-
-            // Картинки — уже после того, как текст и переписка показаны. Каждая
-            // готовая (или не сгенерировавшаяся) картинка перерисовывает ленту сама:
-            // спиннер на её месте сменяется результатом, не дожидаясь конца пачки.
-            if (imageTargets.length) {
-                await attachGeneratedImages(photoTargets, () => {
-                    saveFeed();
-                    renderFeed();
-                    // Фон (лента) обновился, но если пользователь уже открыл этот
-                    // пост в треде, страница треда сама себя не перерисует —
-                    // спиннер/затычка там иначе висели бы до следующего открытия
-                    refreshOpenDetailViewsFor(photoTargets);
+        // Пост игрока модель возвращает первым — вложения прикрепляем к нему
+        if (hasUserPost) {
+            let ownIndex = newPosts.findIndex(p => normHandle(p.handle) === normHandle(userHandle));
+            if (ownIndex === -1) {
+                // Модель забыла его вернуть — восстанавливаем сами, иначе пост пропал бы
+                const profile = resolveAuthorProfile(userHandle, activeProfiles);
+                rawPosts.unshift({});
+                newPosts.unshift({
+                    text: '', likes: 0, retweets: 0, handle: profile.handle, name: profile.name,
+                    avatar: profile.avatar || '', color: profile.color || '#333', replies: [], batchId, rpMinutes: rpClock,
                 });
+                ownIndex = 0;
             }
-        } catch (e) {
-            console.error("[NOVA] AI processing failed", e);
-            toastr.error(t("Ошибка генерации:") + " " + describeApiError(e));
-            $loader.remove();
-            // Пост не ушёл — возвращаем его в окно вместе с вложениями
-            if (hasUserPost) postComposer?.restore({ text: userPostText || '', photo, music, poll });
+            const ownPost = newPosts[ownIndex];
+            // Текст — ровно тот, что написал игрок, а не пересказ модели
+            ownPost.text = userPostText || '';
+            ownPost.rpMinutes = rpClock;
+            if (poll) ownPost.poll = applyPollVotes(poll, rawPosts[ownIndex].poll_votes);
+            if (music) {
+                ownPost.musicShare = music;
+                recordSharedTracks(music.tracks);
+            }
+            if (photo) {
+                Object.assign(ownPost, photo);
+                // Модель уже смотрела на фото, отвечая на пост — просили описание
+                // в том же ответе. Кладём в то же поле, что показывает кнопка
+                // «промпт» у сгенерированных картинок: одна кнопка на все фото.
+                const caption = String(ownPost.image_caption || '').trim();
+                if (photo.userPhoto && caption) ownPost.imagePrompt = caption;
+            }
+            delete ownPost.image_caption;
         }
-        $loader.remove();
+
+        // Фото от персонажей. Пост игрока пропускаем: его картинку выбирает он сам.
+        const allPostsFlat = [];
+        const collectAll = (list) => {
+            (list || []).forEach(p => {
+                allPostsFlat.push(p);
+                if (p.replies) collectAll(p.replies);
+            });
+        };
+        collectAll(newPosts);
+
+        // Тег вырезаем из текста ВСЕГДА, а не только когда генерация включена и есть
+        // бюджет: иначе при выключенной фиче или превышенном лимите сырой
+        // <img data-iig-instruction=...> остаётся в посте — виден в подписи и, что хуже,
+        // уезжает в скрытый саммари чата, где его подхватит sillyimages и нарисует
+        // дубль прямо в ролеплее
+        allPostsFlat.forEach(absorbImageTag);
+        allPostsFlat.forEach(p => absorbRelationshipTag(p, hold.chatId));
+        allPostsFlat.forEach(absorbMusicTag);
+
+        const photoTargets = allPostsFlat.filter(p => normHandle(p.handle || p.author_handle) !== normHandle(userHandle));
+
+        // Кто из них реально получит картинку в этом заходе — вычисляем ДО вставки
+        // в ленту, чтобы на первом же рендере у них сразу стоял спиннер, а не
+        // пустое место, которое через секунду дёрнется.
+        const imageTargets = getImageGenTargets(photoTargets);
+        imageTargets.forEach(item => { item.imagePending = true; });
+        // Кому фото не досталось — за лимитом, заблокирован, или это пост самого
+        // игрока (его картинку он выбирает сам): служебное поле им не нужно,
+        // иначе оно зависает в сохранённом объекте навсегда
+        allPostsFlat.forEach(p => { if (!imageTargets.includes(p)) delete p.image_prompt; });
+
+        // Текст показываем сразу, не дожидаясь картинок: пользователь читает ленту,
+        // пока фото ещё генерируются на её местах.
+        // Свежие сверху — по времени поста, а не по порядку в ответе модели
+        newPosts.sort((a, b) => b.rpMinutes - a.rpMinutes);
+        feedPosts = [...newPosts, ...feedPosts];
+
+        const storyEnv = {
+            clock: rpClock, batchId, userHandle,
+            resolveAuthor: (handle, name) => (handle || name ? resolveAuthorProfile(handle, activeProfiles, name) : null),
+            canPhoto: handle => storiesInfo.canDraw && canAttachPhoto(handle),
+        };
+        const storyReplies = applyStoryViews(ownStories, data.story_views, storyEnv);
+        const rawStories = Array.isArray(data.stories) ? data.stories.filter(s => s && typeof s === 'object') : [];
+        rawStories.forEach(absorbImageTag);
+        const newStories = buildStories(rawStories, storyEnv);
+        stories = dropExpired([...stories, ...newStories], rpClock);
+        saveFeed();
+        finish();
         renderFeed();
+
+        storyReplies.forEach(({ author, text, story }) => {
+            receiveStoryDM(author, { text: stripInlineSenderPrefix(text, author.handle), storyReply: storyRef(story) }, t('ответ на вашу сторис'));
+        });
+        newStories.filter(s => s.mention).forEach(story => receiveStoryDM(story, { storyMention: storyRef(story) }, t('отметка в сторис')));
+
+        if (data.dm && data.dm.author_handle && data.dm.text) {
+            // Модель может адресовать сообщение в существующую групповую беседу —
+            // тогда автор и тред это РАЗНЫЕ сущности, и отправителя надо сохранить отдельно.
+            // Хэндл группы иногда приезжает прямо в author_handle, поэтому ищем и по нему.
+            const groupHandle = data.dm.group_handle || data.dm.thread_handle || data.dm.author_handle;
+            let thread = dmThreads.find(t => t.isGroup && normHandle(t.handle) === normHandle(groupHandle));
+
+            // Автор — участник группы, а не сама беседа. Иначе отправителем показывался «@group_xxxx».
+            let authorHandle = data.dm.author_handle;
+            if (thread && normHandle(authorHandle) === normHandle(thread.handle)) {
+                authorHandle = (thread.participants || [])[0] || authorHandle;
+            }
+            const profile = resolveAuthorProfile(authorHandle, activeProfiles, data.dm.name);
+
+            if (!thread) thread = dmThreads.find(t => !t.isGroup && normHandle(t.handle) === normHandle(profile.handle));
+
+            // Личная переписка — разговор РОВНО ДВОИХ: игрока и владельца треда.
+            // Модель регулярно присылает сюда болтовню персонажей МЕЖДУ СОБОЙ
+            // («[@kid]: ты видел? [@bepo]: ага»), и раньше это раскладывалось в
+            // личку игрока от чужого имени: ему приходило то, что адресовано не ему.
+            // В группе третий голос законен — там участников много, режем только
+            // один на один. Тред при этом ещё НЕ создан и не поднят наверх: если
+            // после отсева писать нечего, список сообщений не должен даже дрогнуть.
+            const ownerHandle = thread ? thread.handle : profile.handle;
+            const isGroupThread = !!thread?.isGroup;
+
+            // В одном text может лежать целая перепалка с пометками [@handle] —
+            // раскладываем её на отдельные сообщения от нужных участников
+            const chunks = splitMultiSpeakerText(data.dm.text).map(chunk => {
+                const chunkProfile = chunk.handle
+                    ? resolveAuthorProfile(chunk.handle, activeProfiles, null)
+                    : profile;
+                if (!isGroupThread && normHandle(chunkProfile.handle) !== normHandle(ownerHandle)) {
+                    console.warn('[NOVA] В личный тред', ownerHandle, 'пришла реплика от', chunkProfile.handle, '— это разговор персонажей между собой, пропускаем');
+                    return null;
+                }
+                const text = stripInlineSenderPrefix(chunk.text, chunkProfile.handle);
+                return text ? { profile: chunkProfile, text } : null;
+            }).filter(Boolean);
+
+            if (chunks.length) {
+                if (!thread) {
+                    thread = {
+                        name: profile.name,
+                        handle: profile.handle,
+                        avatar: profile.avatar,
+                        color: profile.color,
+                        unread: 0,
+                        messages: []
+                    };
+                    dmThreads.unshift(thread);
+                } else {
+                    dmThreads = dmThreads.filter(t => t !== thread);
+                    dmThreads.unshift(thread);
+                }
+
+                chunks.forEach(({ profile: chunkProfile, text }) => {
+                    thread.messages.push({
+                        // Имя и хэндл автора обязательны: в группе подпись берётся именно отсюда,
+                        // а без них рендер показывал служебное «npc»
+                        text,
+                        sender: 'npc',
+                        sender_name: chunkProfile.name,
+                        sender_handle: chunkProfile.handle,
+                        time: new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})
+                    });
+                    thread.unread += 1;
+                });
+
+                toastr.success(`${t('Новое сообщение от')} ${profile.name}${thread.isGroup ? ` ${t('в')} «${thread.name}»` : ''}!`);
+                updateUnreadBadge();
+            }
+        }
+
+        saveFeed();
+        renderDMs();
+
+        // Картинки — уже после того, как текст и переписка показаны. Каждая
+        // готовая (или не сгенерировавшаяся) картинка перерисовывает ленту сама:
+        // спиннер на её месте сменяется результатом, не дожидаясь конца пачки.
+        if (imageTargets.length) {
+            await attachGeneratedImages(photoTargets, () => {
+                hold.save();
+                if (!hold.isOpen()) return;
+                renderFeed();
+                // Фон (лента) обновился, но если пользователь уже открыл этот
+                // пост в треде, страница треда сама себя не перерисует —
+                // спиннер/затычка там иначе висели бы до следующего открытия
+                refreshOpenDetailViewsFor(photoTargets);
+            }, hold);
+        }
     }
 
     async function generateNPCFolder(note = '') {
@@ -6607,6 +7131,7 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-backdrop').on('click', function(e) {
             if (e.target === this) {
                 $(this).fadeOut(200);
+                storiesView?.close();
                 clearDMThemeVars();
                 stopMoodTubeStatePoll();
             }
@@ -6722,7 +7247,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 insertEventsTranscript();
             } catch (e) {
                 console.error('[NOVA] Transcript insert failed', e);
-                toastr.error(t('Не удалось вставить переписку:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось вставить переписку:') + ' ' + errorText(e));
             }
         });
 
@@ -6868,7 +7393,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 if (fieldsUpdated > 0) toastr.success(t('Хранилище сжато'), 'NOVA');
             } catch (e) {
                 console.error('[NOVA] compactStorage failed', e);
-                $result.text(t('Не получилось:') + ' ' + String(e.message || e));
+                $result.text(t('Не получилось:') + ' ' + errorText(e));
             } finally {
                 $btn.prop('disabled', false).find('i').removeClass('fa-spin');
             }
@@ -6903,7 +7428,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 if ($('#nova-view-feed').hasClass('active')) renderFeed();
             } catch (e) {
                 console.error('[NOVA] Уборка картинок не удалась', e);
-                $result.text(t('Не получилось:') + ' ' + String(e.message || e));
+                $result.text(t('Не получилось:') + ' ' + errorText(e));
             } finally {
                 $btn.prop('disabled', false);
             }
@@ -6925,8 +7450,10 @@ import * as tavernExtensions from '../../../extensions.js';
             const removedPosts = feedPosts.filter(p => p.batchId === maxBatchId);
             removedPosts.forEach(revertRelationshipsDeep);
             feedPosts = feedPosts.filter(p => p.batchId !== maxBatchId);
+            const removedStories = stories.filter(s => s.batchId === maxBatchId);
+            stories = stories.filter(s => s.batchId !== maxBatchId);
             saveFeed();
-            releaseNovaImages(removedPosts);
+            releaseNovaImages([removedPosts, removedStories]);
             renderFeed();
             toastr.success(t('Последняя генерация удалена.'));
         });
@@ -6940,16 +7467,18 @@ import * as tavernExtensions from '../../../extensions.js';
 
         $('#nova-delete-all').on('click', () => {
             $('#nova-delete-options-modal').fadeOut(200);
-            if (feedPosts.length === 0 && dmThreads.length === 0) return;
-            novaConfirm(`${t('Удалить все посты и все сообщения?')} ${t('Это действие необратимо.')}`, () => {
+            if (feedPosts.length === 0 && dmThreads.length === 0 && stories.length === 0) return;
+            novaConfirm(`${t('Удалить все посты, сторис и сообщения?')} ${t('Это действие необратимо.')}`, () => {
                 const removedPosts = feedPosts.slice();
                 const removedThreads = dmThreads.slice();
                 removedPosts.forEach(revertRelationshipsDeep);
                 removedThreads.forEach(th => (th?.messages || []).forEach(revertRelationshipsDeep));
+                const removedStories = stories;
                 feedPosts = [];
                 dmThreads = [];
+                stories = [];
                 saveFeed();
-                releaseNovaImages(removedPosts);
+                releaseNovaImages([removedPosts, removedStories]);
                 releaseNovaImages(removedThreads);
                 renderFeed();
                 renderDMs();
@@ -7006,7 +7535,7 @@ import * as tavernExtensions from '../../../extensions.js';
             drawImage: prompt => drawShot(prompt),
             onSubmit: async ({ text, photo: draftPhoto, music, poll }) => {
                 // Пока лента обновляется, второй запрос не уйдёт — пост бы потерялся
-                if ($('#nova-feed-loader').length) {
+                if (isFeedGenerating()) {
                     toastr.info(t('Лента ещё обновляется, подождите.'));
                     return false;
                 }
@@ -7017,6 +7546,9 @@ import * as tavernExtensions from '../../../extensions.js';
             },
         });
         $('#nova-create-post-btn').on('click', () => postComposer.open());
+        setupStories();
+        setupMessageExtras();
+        bindReactionSettings();
 
         $('#nova-context-size').on('input', function() {
             $('#nova-context-size-val').text($(this).val());
@@ -7163,10 +7695,12 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-save-manual-npc-btn').on('click', saveNpcFromEditor);
 
         $('#nova-delete-npc-btn').on('click', async () => {
-            if (!npcEditorState.npc) return;
-            await deleteNpc(npcEditorState.npc, () => {
+            const { npc } = npcEditorState;
+            if (!npc) return;
+            await deleteNpc(npc, () => {
                 $('#nova-view-create-npc').removeClass('active');
                 renderProfilesTab();
+                refreshOpenProfile(getOpenThread(), npc.handle);
                 const openFolder = getAllFolders().find(f => f.id === currentOpenFolderId);
                 if (openFolder && $('#nova-view-folder-overlay').hasClass('active')) openFolderOverlay(openFolder);
             });
@@ -7218,27 +7752,25 @@ import * as tavernExtensions from '../../../extensions.js';
             $('#nova-view-single-post').removeClass('active');
             replySelectMode = false;
             selectedReplyKeys.clear();
-            currentSinglePostIndex = null;
+            currentSinglePost = null;
         });
 
         $('#nova-reply-select-mode-btn').on('click', () => {
-            if (currentSinglePostIndex === null) return;
+            if (!currentSinglePost) return;
             replySelectMode = true;
             selectedReplyKeys.clear();
-            openSinglePost(currentSinglePostIndex);
+            openSinglePost(feedPosts.indexOf(currentSinglePost));
         });
 
         $('#nova-reply-cancel-select-btn').on('click', () => {
             replySelectMode = false;
             selectedReplyKeys.clear();
-            if (currentSinglePostIndex !== null) openSinglePost(currentSinglePostIndex);
+            if (currentSinglePost) openSinglePost(feedPosts.indexOf(currentSinglePost));
         });
 
         $('#nova-reply-confirm-delete-btn').on('click', () => {
-            if (selectedReplyKeys.size === 0 || currentSinglePostIndex === null) return;
-            const postIndex = currentSinglePostIndex;
-            const post = feedPosts[postIndex];
-            if (!post) return;
+            if (selectedReplyKeys.size === 0 || !currentSinglePost) return;
+            const post = currentSinglePost;
 
             const label = pluralUi(selectedReplyKeys.size, { ru: ['ответ', 'ответа', 'ответов'], en: ['reply', 'replies'] });
             novaConfirm(`${t('Удалить')} ${label} ${t('вместе со всеми вложенными?')} ${t('Это действие необратимо.')}`, () => {
@@ -7273,7 +7805,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 releaseNovaImages(removed);
                 replySelectMode = false;
                 selectedReplyKeys.clear();
-                openSinglePost(postIndex);
+                openSinglePost(feedPosts.indexOf(post));
                 renderFeed();
                 toastr.success(`${t('Удалено:')} ${label}.`);
             });
@@ -7377,6 +7909,31 @@ import * as tavernExtensions from '../../../extensions.js';
         return '';
     }
 
+    function renderReactionSettings() {
+        const style = emojiStyle(getNovaSettings().emoji_style);
+        const quick = quickReaction(getNovaSettings().quick_reaction);
+        $('#nova-quick-reaction').html([...REACTIONS, ''].map(e => `
+            <button type="button" role="radio" aria-checked="${e === quick}" data-e="${e}">${e ? reactionEmoji(e, style) : t('Выкл')}</button>`).join(''));
+        $('#nova-emoji-styles').html(Object.entries(EMOJI_STYLES).map(([id, name]) => `
+            <button type="button" class="nova-row" role="radio" aria-checked="${id === style}" data-style="${id}">
+                <span class="nova-row-main"><span class="nova-row-title">${escapeHtml(t(name))}</span><span class="nova-emoji-row">${REACTIONS.map(e => reactionEmoji(e, id)).join('')}</span></span>
+                <i class="fa-solid fa-check"></i>
+            </button>`).join(''));
+    }
+
+    function bindReactionSettings() {
+        const save = (key, value, focus) => {
+            const { extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
+            extensionSettings.NOVA ??= {};
+            extensionSettings.NOVA[key] = value;
+            saveSettingsDebounced();
+            updateSettingsSummaries();
+            $(focus).trigger('focus');
+        };
+        $('#nova-quick-reaction').on('click', 'button', function() { save('quick_reaction', this.dataset.e, `#nova-quick-reaction [data-e="${this.dataset.e}"]`); });
+        $('#nova-emoji-styles').on('click', 'button', function() { save('emoji_style', this.dataset.style, `#nova-emoji-styles [data-style="${this.dataset.style}"]`); });
+    }
+
     /** Текущие значения под строками списка настроек — чтобы не открывать страницу ради проверки. */
     function updateSettingsSummaries() {
         renderChoices();
@@ -7386,6 +7943,8 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-sum-context').text(`${t('Ролевая')} ${amount('nova-context-size')} · ${t('лента')} ${amount('nova-feed-history-size')} · ${t('личка')} ${amount('nova-dm-history-size')}`);
         $('#nova-thinking-note').text(describeThinkingCaveat());
         $('#nova-sum-look').text(`${picked('nova-ui-language')} · ${picked('nova-theme')}`);
+        $('#nova-sum-reactions').text(t(EMOJI_STYLES[emojiStyle(getNovaSettings().emoji_style)]));
+        if ($('#nova-view-settings').attr('data-page') === 'reactions') renderReactionSettings();
         const image = getImageSettings();
         const profile = getActiveImageProfile();
         $('#nova-sum-generator').text(profile ? [profile.name, profile.model].filter(Boolean).join(' · ') : t('Не подключён'));
@@ -7838,7 +8397,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 }
             } catch (e) {
                 console.error('[NOVA] Не удалось загрузить референс', e);
-                toastr.error(t('Не удалось загрузить референс:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось загрузить референс:') + ' ' + errorText(e));
             } finally {
                 pendingRefSlotId = null;
             }
@@ -7991,7 +8550,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 toastr.success(`${t('Загружено моделей:')} ${models.length}`, 'NOVA');
             } catch (e) {
                 console.error('[NOVA] Не удалось получить список моделей', e);
-                toastr.error(String(e.message || e), 'NOVA', { timeOut: 12000 });
+                toastr.error(errorText(e), 'NOVA', { timeOut: 12000 });
             } finally {
                 $btn.prop('disabled', false).find('i').removeClass('fa-spin');
             }
@@ -8099,7 +8658,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 toastr.success(t('Профиль работает'), 'NOVA');
             } catch (e) {
                 console.error('[NOVA] Проверка профиля картинок не прошла', e);
-                toastr.error(String(e.message || e), 'NOVA', { timeOut: 12000 });
+                toastr.error(errorText(e), 'NOVA', { timeOut: 12000 });
             } finally {
                 $btn.prop('disabled', false).text(t('Проверить'));
             }
@@ -8221,7 +8780,7 @@ import * as tavernExtensions from '../../../extensions.js';
                 renderImageSettings();
             } catch (e) {
                 console.error('[NOVA] Не удалось загрузить превью стиля', e);
-                toastr.error(t('Не удалось загрузить превью:') + ' ' + (e.message || ''));
+                toastr.error(t('Не удалось загрузить превью:') + ' ' + errorText(e));
             }
         });
     }
@@ -8379,12 +8938,16 @@ import * as tavernExtensions from '../../../extensions.js';
         $('#nova-public-profile-bio').text(profile.desc || '');
         // Писать можно тем, кто участвует в ленте: себе и случайному прохожему — нет
         const contact = getActiveProfiles().find(p => !p.isUser && normHandle(p.handle) === normHandle(profile.handle));
-        $('#nova-public-profile-message').toggle(!!contact).off('click').on('click', () => {
+        const alreadyInChat = contact && normHandle(getOpenThread()?.handle) === normHandle(contact.handle);
+        $('#nova-public-profile-message').toggle(!!contact && !alreadyInChat).off('click').on('click', () => {
             $('#nova-view-public-profile, #nova-view-single-post').removeClass('active');
             $('.nova-nav-btn[data-target="dms"]').click();
             openDMWith(contact);
         });
         $('#nova-public-profile-avatar').html(renderThreadAvatar(profile, 72));
+        const known = profile.memberId || findNpcByHandle(getAllFolders(), profile.handle, getCurrentChatId());
+        $('#nova-public-profile-edit').text(known ? t('Изменить') : t('Создать профиль'))
+            .off('click').on('click', () => editProfile(profile));
 
         // Шапка профиля: своя картинка либо однотонная заливка
         const $banner = $('#nova-public-profile-banner');
@@ -8517,12 +9080,66 @@ import * as tavernExtensions from '../../../extensions.js';
         return null;
     }
 
+    /** Открытая сейчас личная переписка. */
+    function getOpenThread() {
+        const $dm = $('#nova-view-single-dm');
+        if (!$dm.hasClass('active')) return null;
+        return dmThreads.find(th => !th.isGroup && th.handle === $dm.attr('data-thread-handle')) || null;
+    }
+
+    /** Чей это хэндл: участник ленты, выключенный герой, NPC из папок, собеседник без профиля, прохожий. */
+    function findProfile(handle) {
+        const same = p => p.handle && normHandle(p.handle) === normHandle(handle);
+        return getActiveProfiles().find(same)
+            || getActiveProfiles({ withDisabled: true }).find(same)
+            || findNpcByHandle(getAllFolders(), handle, getCurrentChatId())
+            || dmThreads.find(th => !th.isGroup && same(th))
+            || findPostAuthor(feedPosts, handle);
+    }
+
+    function editProfile(profile) {
+        if (profile.memberId) {
+            clearDMThemeVars();
+            $('#nova-view-public-profile, #nova-view-single-post, #nova-view-single-dm').removeClass('active');
+            $('.nova-nav-btn[data-target="chars"]').click();
+            const $card = $('.nova-char-card').filter((_, el) => el.dataset.memberId === String(profile.memberId)).addClass('expanded');
+            const scroller = $card.closest('.nova-content')[0];
+            if (scroller) scroller.scrollTop += $card[0].getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12;
+            return;
+        }
+        const npc = findNpcByHandle(getAllFolders(), profile.handle, getCurrentChatId());
+        if (npc) return openNpcEditor(npc);
+
+        const thread = dmThreads.find(th => !th.isGroup && normHandle(th.handle) === normHandle(profile.handle));
+        // Ролевая и дальше зовёт его прежним именем, как бы его ни назвали в NOVA
+        const fromChat = thread?.messages?.some(m => m.chat);
+        openNpcEditor(null, null, {
+            name: profile.name, handle: profile.handle, avatar: profile.avatar, color: profile.color,
+            chatName: fromChat ? thread.name : undefined,
+        });
+    }
+
+    /** После правки или удаления NPC: переписка и профиль под редактором показывают новое. */
+    function refreshOpenProfile(thread, handle) {
+        if (thread) {
+            const index = dmThreads.indexOf(thread);
+            if (index !== -1) openSingleDM(index);
+        }
+        if (!$('#nova-view-public-profile').hasClass('active')) return;
+        const profile = findProfile(handle);
+        if (profile) openPublicProfile(profile);
+        else $('#nova-view-public-profile').removeClass('active');
+    }
+
+    $(document).on('keydown', '#nova-single-dm-person[data-handle]', e => {
+        if (e.key === 'Enter') $(e.currentTarget).trigger('click');
+    });
+
     $(document).on('click', '.nova-clickable-profile', function(e) {
         e.stopPropagation();
-        const handle = $(this).data('handle');
+        const handle = $(this).attr('data-handle');
         if (!handle) return;
-        const profile = getActiveProfiles().find(p => p.handle && p.handle.toLowerCase() === handle.toLowerCase())
-            || findPostAuthor(feedPosts, handle);
+        const profile = findProfile(handle);
         if (profile) {
             openPublicProfile(profile);
         } else {
@@ -9217,31 +9834,47 @@ import * as tavernExtensions from '../../../extensions.js';
     // Единый редактор: npc === null → создание, иначе редактирование
     let npcEditorState = { npc: null, folderId: 'default', avatar: null, banner: null };
 
-    function openNpcEditor(npc, folderId) {
+    const NEW_CHAT_FOLDER = '__chat';
+
+    /** Знакомый из ролевой — в папку этого чата, чтобы не появлялся в чужих историях. */
+    function pickChatFolderId() {
+        const chatId = getCurrentChatId();
+        return customFolders.find(f => f.active && f.chatIds?.includes(chatId))?.id || (chatId ? NEW_CHAT_FOLDER : 'default');
+    }
+
+    /** @param {Object} [draft] заготовка для того, кто уже писал, но профиля не имеет */
+    function openNpcEditor(npc, folderId, draft = null) {
         const isEdit = !!npc;
+        if (draft) folderId = pickChatFolderId();
+        const source = npc || draft || {};
         const sourceFolder = isEdit ? findNpcFolder(npc.id) : null;
         npcEditorState = {
             npc: npc,
             folderId: sourceFolder?.id || folderId || 'default',
-            avatar: isEdit ? (npc.avatar || null) : null,
-            banner: isEdit ? (npc.banner || null) : null,
+            avatar: source.avatar || null,
+            banner: source.banner || null,
+            draft,
         };
 
-        $('#nova-npc-editor-title').text(isEdit ? t('Редактировать NPC') : t('Создать NPC'));
+        $('#nova-npc-editor-title').text(isEdit ? t('Редактировать NPC') : draft ? t('Создать профиль') : t('Создать NPC'));
         $('#nova-save-manual-npc-text').text(isEdit ? t('Сохранить') : t('Создать'));
         $('#nova-delete-npc-btn').toggle(isEdit);
 
-        fillFolderSelect($('#nova-create-npc-folder-select'), npcEditorState.folderId);
-        $('#nova-create-npc-name').val(isEdit ? npc.name : '');
-        $('#nova-create-npc-handle').val(isEdit ? npc.handle : '');
+        const $folders = $('#nova-create-npc-folder-select');
+        fillFolderSelect($folders);
+        if (folderId === NEW_CHAT_FOLDER) $folders.prepend($('<option>', { value: NEW_CHAT_FOLDER, text: t('Новая: «Знакомые»') }));
+        $folders.val(npcEditorState.folderId);
+        $('#nova-create-npc-name').val(source.name || '');
+        $('#nova-create-npc-handle').val(source.handle || '');
         $('#nova-create-npc-desc').val(isEdit ? (npc.desc || '') : '');
         $('#nova-create-npc-style').val(isEdit ? (npc.style || '') : '');
-        $('#nova-create-npc-color').val(isEdit ? (npc.color || '#607d8b') : '#607d8b');
+        $('#nova-create-npc-color').val(source.color || '#607d8b');
         $('#nova-create-npc-active').prop('checked', isEdit ? npc.active !== false : true);
         $('#nova-create-npc-avatar-input').val('');
 
         renderNpcEditorAvatar();
         renderNpcEditorBanner();
+        bringOverlayToFront(document.getElementById('nova-view-create-npc'));
         $('#nova-view-create-npc').addClass('active');
     }
 
@@ -9280,11 +9913,16 @@ import * as tavernExtensions from '../../../extensions.js';
         if (!handle.startsWith('@')) handle = '@' + handle;
 
         const targetFolderId = $('#nova-create-npc-folder-select').val();
-        const targetFolder = getAllFolders().find(f => f.id === targetFolderId);
+        let targetFolder = getAllFolders().find(f => f.id === targetFolderId);
+        if (targetFolderId === NEW_CHAT_FOLDER) {
+            targetFolder = { id: 'folder_' + Date.now(), name: t('Знакомые'), icon: 'fa-folder', active: true, chatIds: [getCurrentChatId()], npcs: [] };
+            customFolders.push(targetFolder);
+        }
         if (!targetFolder) {
             toastr.error(t('Папка не найдена'));
             return;
         }
+        const openThread = getOpenThread();
 
         const fields = {
             name: name,
@@ -9313,13 +9951,19 @@ import * as tavernExtensions from '../../../extensions.js';
             // Подтягиваем новое имя/аватар в уже опубликованные посты
             syncProfilePosts(oldHandle, npc);
         } else {
-            targetFolder.npcs.push({ id: 'npc_' + Date.now(), ...fields });
+            const { draft } = npcEditorState;
+            const npc = { id: 'npc_' + Date.now(), ...fields, ...(draft?.chatName ? { chatName: draft.chatName } : {}) };
+            targetFolder.npcs.push(npc);
             saveFolders();
-            toastr.success(t('NPC создан!'));
+            if (draft) syncProfilePosts(draft.handle, npc);
+            toastr.success(draft ? t('Профиль создан') : t('NPC создан!'));
         }
 
         $('#nova-view-create-npc').removeClass('active');
         renderProfilesTab();
+        renderDMs();
+        refreshOpenProfile(openThread, handle);
+        chatBridge.scheduleSync(false);
         if ($('#nova-view-folder-overlay').hasClass('active')) {
             const openFolder = getAllFolders().find(f => f.id === (currentOpenFolderId || 'default'));
             if (openFolder) openFolderOverlay(openFolder);
@@ -9826,17 +10470,14 @@ import * as tavernExtensions from '../../../extensions.js';
         // прежний чат до следующего открытия панели, а saveFeed() тем временем может
         // затереть НОВЫЙ чат данными старого (см. защиту в saveFeed самой). loadFeed()
         // тут держит loadedFeedChatId в норме почти всегда, а не только когда повезёт.
+        Object.values(ctx?.extensionSettings?.NOVA?.chatFeedBackups || {}).forEach(list => list.splice(0, list.length - FEED_BACKUPS_MAX));
         detectImageExtensions();
         if (ctx?.eventSource && ctx?.eventTypes?.CHAT_CHANGED) {
             chatBridge.start();
-            ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-                loadFeed();
-                chatBridge.applySettings();
-                chatBridge.scheduleSync(false);
-                if ($('#nova-view-feed').hasClass('active')) renderFeed();
-                if ($('#nova-view-dms').hasClass('active')) renderDMs();
-                updateRelationshipBadge();
-            });
+            ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => refreshAfterChatChange());
+            const { CHAT_RENAMED, CHAT_DELETED, GROUP_CHAT_DELETED } = ctx.eventTypes;
+            if (CHAT_RENAMED) ctx.eventSource.on(CHAT_RENAMED, e => renameChatData(chatIdFromFile(e?.oldFileName), chatIdFromFile(e?.newFileName)));
+            [CHAT_DELETED, GROUP_CHAT_DELETED].filter(Boolean).forEach(name => ctx.eventSource.on(name, chatId => forgetChatData(String(chatId))));
         }
     });
 
@@ -9875,6 +10516,10 @@ import * as tavernExtensions from '../../../extensions.js';
             if (!post) return;
             if (post.image) items.push({ image: post.image, thumbnail: post.thumbnail, prompt: post.imagePrompt, author: post.name || post.handle, source: t('Пост'), post, userPhoto: !!post.userPhoto });
             walkReplies(post.replies, post);
+        });
+
+        stories.forEach(story => {
+            if (story.image) items.push({ image: story.image, thumbnail: story.thumbnail, prompt: story.imagePrompt, author: story.name || story.handle, source: t('Сторис'), story, userPhoto: !!story.userPhoto });
         });
 
         (dmThreads || []).forEach(thread => {
@@ -9940,7 +10585,7 @@ import * as tavernExtensions from '../../../extensions.js';
         // Реальные объекты (пост/ответ/сообщение), а не обёртки items[] — только
         // они дают locateItemContext возможность найти вещь и обновить открытый
         // тред/переписку, да и листать галерею вперёд-назад нужно по ним же
-        const realItems = items.map(it => it.reply || it.post || it.msg || { image: it.image, prompt: it.prompt });
+        const realItems = items.map(it => it.reply || it.post || it.msg || it.story || { image: it.image, prompt: it.prompt });
 
         $grid.off('click', '.nova-gallery-item').on('click', '.nova-gallery-item', function() {
             const index = $(this).data('index');
@@ -10181,7 +10826,7 @@ import * as tavernExtensions from '../../../extensions.js';
             ctx.extensionSettings.NOVA.chatFeeds[chatId] = structuredClone(backup.data);
             ctx.saveSettingsDebounced();
             if (chatId === getCurrentChatId()) {
-                loadFeed();
+                loadFeed({ reload: true });
                 renderFeed();
                 renderDMs();
             }
@@ -10298,6 +10943,10 @@ import * as tavernExtensions from '../../../extensions.js';
     async function regenerateOwnFeedPost(feedIndex) {
         const post = feedPosts[feedIndex];
         if (!post) return;
+        if (isFeedGenerating()) {
+            toastr.info(t('Лента ещё обновляется, подождите.'));
+            return;
+        }
         const text = String(post.text || '');
         const photo = pickPostPhoto(post);
         const imageDataUrl = photo ? await readPostPhoto(photo.image) : '';
@@ -10309,6 +10958,8 @@ import * as tavernExtensions from '../../../extensions.js';
         // с новыми после перегенерации.
         const batchId = post.batchId;
         const toRemove = batchId ? feedPosts.filter(p => p.batchId === batchId) : [post];
+        const place = feedPosts.indexOf(toRemove[0]);
+        const relationshipsBefore = structuredClone(getRelationshipSettings());
         toRemove.forEach(revertRelationshipsDeep);
         feedPosts = batchId ? feedPosts.filter(p => p.batchId !== batchId) : feedPosts.filter(p => p !== post);
         saveFeed();
@@ -10319,7 +10970,14 @@ import * as tavernExtensions from '../../../extensions.js';
             photo, imageDataUrl,
             music: post.musicShare || null,
             poll: createPoll((post.poll?.options || []).map(o => o.text)),
+            // Не вышло — пост и прежние реакции возвращаются на место
+            onFail: hold => {
+                hold.posts.splice(place, 0, ...toRemove);
+                Object.assign(getRelationshipSettings(hold.chatId), relationshipsBefore);
+                hold.save();
+            },
         });
+        releaseNovaImages(toRemove);
     }
 
     /** Один и тот же список кнопок для постов, ответов и DM-сообщений. */
@@ -10415,9 +11073,7 @@ import * as tavernExtensions from '../../../extensions.js';
         $(window).one('resize', () => $menu.remove());
     }
 
-    function showDeleteContextMenu(e, $el) {
-        const dmMsg = resolveLongPressDMTarget($el);
-        if (dmMsg) {
+    function openDMMessageMenu(dmMsg, $el) {
             const actions = [
                 { label: t('Удалить'), icon: 'fa-trash', danger: true, onClick: () => deleteLongPressDMTarget(dmMsg) },
             ];
@@ -10427,13 +11083,28 @@ import * as tavernExtensions from '../../../extensions.js';
             // отвязана от реального состояния треда (thread.wallpaper/theme), и без
             // повторного применения самого действия перегенерация ломала сообщение
             // (оно пересобиралось пустым и зависало в отправке).
-            const isSpecialCard = !!(dmMsg.message.avatarSuggestion || dmMsg.message.wallpaperChange || dmMsg.message.themeChange);
-            if (dmMsg.message.sender === 'user' && !isSpecialCard) {
+            if (dmMsg.message.sender === 'user' && !isSystemMessage(dmMsg.message)) {
                 actions.unshift({ label: t('Перегенерировать'), icon: 'fa-rotate', onClick: () => regenerateOwnDMMessage(dmMsg) });
             }
-            showItemActionMenu(actions);
-            return;
-        }
+            if (dmMsg.message.text) {
+                actions.unshift({ label: t('Копировать'), icon: 'fa-copy', onClick: () => copyText(dmMsg.message.text) });
+            }
+            const bubble = $el.closest('.nova-dm-message-wrapper').find('.nova-dm-row').children(':not(input, .nova-dm-react-btn)')[0]
+                || $el.closest('.nova-dm-message-wrapper').find('.nova-story-quote')[0];
+            if (!bubble) return showItemActionMenu(actions);
+            openMessageMenu({
+                host: document.getElementById('nova-view-single-dm'),
+                bubble, actions,
+                mine: dmMsg.message.sender === 'user',
+                reactions: canReact(dmMsg.message) ? REACTIONS.map(e => ({ e, html: reactionEmoji(e) })) : [],
+                current: ownReaction(dmMsg.message),
+                onPick: e => reactToMessage(dmMsg, e),
+            });
+    }
+
+    function showDeleteContextMenu(e, $el) {
+        const dmMsg = resolveLongPressDMTarget($el);
+        if (dmMsg) return openDMMessageMenu(dmMsg, $el);
 
         const target = resolveLongPressTarget($el);
         if (!target) return;
@@ -10482,6 +11153,10 @@ import * as tavernExtensions from '../../../extensions.js';
         const { thread, msgIndex } = target;
         const msg = thread.messages[msgIndex];
         if (!msg) return;
+        if (isDMGenerating(thread)) {
+            toastr.info(t('Дождитесь ответа — по этой переписке уже идёт генерация.'));
+            return;
+        }
 
         // Несколько строк, отправленных разом через Enter (см. #nova-single-dm-reply-btn),
         // лежат в треде как отдельные подряд идущие сообщения юзера без ответа между
@@ -10489,72 +11164,29 @@ import * as tavernExtensions from '../../../extensions.js';
         // а не только кликнутую строку, иначе соседние строки остаются висеть без
         // ответа модели (раньше это работало только если жать на самую последнюю).
         let start = msgIndex;
-        while (start > 0 && thread.messages[start - 1].sender === 'user') start--;
+        while (start > 0 && thread.messages[start - 1].sender === 'user' && !isAnswered(thread.messages[start - 1])) start--;
         let userEnd = msgIndex;
-        while (userEnd + 1 < thread.messages.length && thread.messages[userEnd + 1].sender === 'user') userEnd++;
+        while (userEnd + 1 < thread.messages.length && thread.messages[userEnd + 1].sender === 'user' && !isAnswered(thread.messages[userEnd])) userEnd++;
 
-        const batch = [];
-        for (const m of thread.messages.slice(start, userEnd + 1)) {
-            let imageDataUrl = '';
-            if (m.image) {
-                try {
-                    imageDataUrl = `data:image/jpeg;base64,${await referenceToBase64(m.image)}`;
-                } catch (e) {
-                    console.warn('[NOVA] Не удалось перечитать фото сообщения для перегенерации', e);
-                }
-            }
-            // Карточка перевода денег живёт в text: '' + transfer: {...} — если не
-            // перенести transfer сюда, пересборка ниже даст пустое сообщение без
-            // текста И без карточки, которое зависает в отправке (баг с "ломается").
-            batch.push({ text: String(m.text || ''), imageDataUrl, transfer: m.transfer ? { ...m.transfer } : undefined, sticker: m.sticker ? { ...m.sticker } : undefined });
-        }
-
-        // Убираем весь блок юзера и всё, что шло ПОСЛЕ него до следующего сообщения
-        // юзера — это реакция именно на него, а не вся дальнейшая переписка
+        // Убираем и всё, что шло ПОСЛЕ него до следующего сообщения юзера — это
+        // реакция именно на него, а не вся дальнейшая переписка
         let end = userEnd + 1;
         while (end < thread.messages.length && thread.messages[end].sender !== 'user') end++;
-        thread.messages.slice(start, end).forEach(m => {
-            revertRelationshipsDeep(m);
-            revertWallpaperIfDeleted(thread, m);
-            revertThemeIfDeleted(thread, m);
-        });
-        // Свои фото пересохраняются ниже новыми файлами — старые копии больше не нужны
         const removed = thread.messages.splice(start, end - start);
+        // Сами сообщения остаются теми же, со всеми вложениями — просто уходят заново
+        const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const batch = removed.splice(0, userEnd - start + 1);
+        batch.forEach(m => { resetOwnMessage(m).time = time; });
+        thread.messages.push(...batch);
+        removed.forEach(revertRelationshipsDeep);
         saveFeed();
         releaseNovaImages(removed);
-        openSingleDM(target.threadIndex);
+        openSingleDM(thread);
 
         // Картинку отдаём модели один раз — она относится к первому сообщению серии
         // (см. тот же принцип в отправке новых сообщений)
-        let firstImageDataUrl = null;
-        for (const item of batch) {
-            let imagePathForNext = '';
-            let imageThumbForNext = '';
-            if (item.imageDataUrl) {
-                try {
-                    const uploaded = await uploadNovaImageWithThumbnail(item.imageDataUrl);
-                    imagePathForNext = uploaded.image;
-                    imageThumbForNext = uploaded.thumbnail;
-                    if (!firstImageDataUrl) firstImageDataUrl = item.imageDataUrl;
-                } catch (e) {
-                    console.warn('[NOVA] Не удалось повторно сохранить фото сообщения', e);
-                }
-            }
-            thread.messages.push({
-                text: item.text,
-                image: imagePathForNext || undefined,
-                thumbnail: imageThumbForNext || undefined,
-                userPhoto: !!imagePathForNext || undefined,
-                transfer: item.transfer,
-                sticker: item.sticker,
-                sender: 'user',
-                time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            });
-        }
-        saveFeed();
-        openSingleDM(target.threadIndex);
-
-        await generateDMResponse(target.threadIndex, firstImageDataUrl);
+        const photo = batch.map(m => m.image || m.avatarSuggestion?.image || m.wallpaperChange?.image).find(Boolean);
+        await generateDMResponse(thread, photo ? await readPostPhoto(photo) : null);
     }
 
     let longPressTimer;

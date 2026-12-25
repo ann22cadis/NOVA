@@ -49,7 +49,7 @@ const RP_LANGUAGES = {
             dms: 'ЛИЧНЫЕ СООБЩЕНИЯ:',
             summaryLabel: 'События в соцсети',
             transcriptLabel: 'Переписка в соцсети',
-            smsInstruction: '[Когда персонаж по сюжету пишет кому-то в мессенджере, выводи каждое сообщение одной строкой: тег и сразу после него текст. Пример:\n[SMS Имя → {{user}}] Ты где?\n[SMS Имя → {{user}}] Я внизу.\nТег пиши ровно так, на каждое сообщение свой. Без кода, цитат, кавычек, звёздочек и линий вокруг. Только если переписка уместна. За {{user}} не пиши, уже отправленные сообщения не повторяй.]',
+            smsInstruction: '[Когда персонаж по сюжету пишет кому-то в мессенджере, выводи каждое сообщение одной строкой: тег и сразу после него текст. Пример:\n[SMS Имя → {{user}}] Ты где?\n[SMS Имя → {{user}}] Я внизу.\nТег пиши ровно так, на каждое сообщение свой. Без кода, цитат, кавычек, звёздочек и линий вокруг.\nПереписка персонажей между собой — теми же тегами, слева кто пишет, справа кому:\n[SMS Имя1 → Имя2] Ты где?\n[SMS Имя2 → Имя1] Уже еду.\nЕсли это беседа, справа её название, одинаковое у всех. Имя каждого пиши всегда одинаково, как в истории. Только если переписка уместна. За {{user}} не пиши, уже отправленные сообщения не повторяй.]',
             smsGroups: list => `[Групповые беседы в мессенджере, {{user}} состоит в каждой: ${list}. Туда пишут так: [SMS Имя участника → Название беседы] текст. Отвечать могут несколько участников, каждый от своего имени.]`,
             avatarAccepted: 'персонаж принял и уже сменил фото',
             avatarDeclined: 'персонаж отклонил',
@@ -66,6 +66,15 @@ const RP_LANGUAGES = {
             imageInText: (text, prompt) => `${text} [прикреплено изображение${prompt ? `: ${prompt}` : ''}]`,
             imageOnly: prompt => `[прислал(а) изображение${prompt ? `: ${prompt}` : ''}]`,
             sticker: (name, pack) => `[стикер «${name}»${pack ? ` из набора «${pack}»` : ''}]`,
+            storyPhoto: prompt => `фото${prompt ? `: ${prompt}` : ''}`,
+            storyReply: what => `[ответ на сторис: ${what}]`,
+            storyFrom: (who, friends) => `${who}, сторис${friends ? ' для близких друзей' : ''}`,
+            storyMention: what => `[отметка игрока в сторис: ${what}]`,
+            storyRepost: (who, what) => `репост сторис ${who} (${what})`,
+            storyTags: list => `отмечены: ${list || 'игрок'}`,
+            voice: text => `[голосовое сообщение] ${text}`,
+            reactions: list => `[реакции: ${list}]`,
+            reactedBy: (who, e) => `${who || 'игрок'} ${e}`,
         },
     },
     en: {
@@ -103,7 +112,7 @@ const RP_LANGUAGES = {
             dms: 'PRIVATE MESSAGES:',
             summaryLabel: 'Social media events',
             transcriptLabel: 'Social media transcript',
-            smsInstruction: '[When a character texts someone in the story, put each message on one line: the tag, then the text right after it. Example:\n[SMS Name → {{user}}] Where are you?\n[SMS Name → {{user}}] I am downstairs.\nWrite the tag exactly like this, one per message. No code formatting, blockquotes, quotation marks, asterisks or divider lines around it. Only when texting fits the scene. Never text on behalf of {{user}} and never repeat messages already sent.]',
+            smsInstruction: '[When a character texts someone in the story, put each message on one line: the tag, then the text right after it. Example:\n[SMS Name → {{user}}] Where are you?\n[SMS Name → {{user}}] I am downstairs.\nWrite the tag exactly like this, one per message. No code formatting, blockquotes, quotation marks, asterisks or divider lines around it.\nCharacters texting each other use the same tags, sender on the left, recipient on the right:\n[SMS Name1 → Name2] Where are you?\n[SMS Name2 → Name1] On my way.\nIn a group chat the right side is its title, the same for everyone. Always spell each name the same way, as in the story. Only when texting fits the scene. Never text on behalf of {{user}} and never repeat messages already sent.]',
             smsGroups: list => `[Group chats in the messenger, {{user}} is in each of them: ${list}. To post there: [SMS Member name → Group name] text. Several members may reply, each under their own name.]`,
             avatarAccepted: 'the character accepted and already changed their photo',
             avatarDeclined: 'the character declined',
@@ -119,6 +128,15 @@ const RP_LANGUAGES = {
             imageInText: (text, prompt) => `${text} [image attached${prompt ? `: ${prompt}` : ''}]`,
             imageOnly: prompt => `[sent an image${prompt ? `: ${prompt}` : ''}]`,
             sticker: (name, pack) => `[sticker "${name}"${pack ? ` from the "${pack}" pack` : ''}]`,
+            storyPhoto: prompt => `photo${prompt ? `: ${prompt}` : ''}`,
+            storyReply: what => `[reply to a story: ${what}]`,
+            storyFrom: (who, friends) => `${who}, ${friends ? 'close friends ' : ''}story`,
+            storyMention: what => `[tagged the player in a story: ${what}]`,
+            storyRepost: (who, what) => `repost of a story by ${who} (${what})`,
+            storyTags: list => `tagged: ${list || 'the player'}`,
+            voice: text => `[voice message] ${text}`,
+            reactions: list => `[reactions: ${list}]`,
+            reactedBy: (who, e) => `${who || 'the player'} ${e}`,
         },
     },
 };
@@ -201,6 +219,60 @@ ${protocol}` : ''}${style ? `
 
 CURRENT DEFAULT VISUAL STYLE (applied automatically when "style" is left empty — no need to restate it in "prompt"):
 ${style}` : ''}`;
+    },
+
+    /**
+     * Сторис для промпта ленты: персонажи выкладывают свои и смотрят сторис игрока.
+     * @param {object} opts
+     * @param {boolean} opts.canDraw подключён ли генератор картинок
+     * @param {string} opts.allowedHandles кому фото разрешено; пусто — всем
+     * @param {Array<{what: string, friends: boolean, seenBy: string, photoNote: string}>} opts.own живые сторис игрока, по порядку
+     */
+    storiesBlock({ canDraw = false, allowedHandles = '', own = [] } = {}) {
+        const L = rp();
+        const photo = canDraw
+            ? `- Most stories are photos: put "image_prompt" on the story — ENGLISH, one dense paragraph describing a vertical phone snapshot, made by the same rules as every other photo prompt here. "text" is then a short caption and may be "". Story photos do NOT count towards the photo limit. Never put an <img> tag into a story.${allowedHandles ? `
+- Only these accounts may have a photo in a story: ${allowedHandles}. Everyone else posts text.` : ''}`
+            : '- Stories are TEXT ONLY right now. Do not describe a photo that is not there.';
+        const ownPart = own.length ? `
+
+THE USER'S OWN STORIES that are up right now:
+${own.map((s, i) => `${i + 1}. ${s.friends ? '(CLOSE FRIENDS ONLY) ' : ''}${s.what || '(no text)'}${s.photoNote ? ` ${s.photoNote}` : ''}${s.seenBy ? ` — already seen by ${s.seenBy}` : ''}`).join('\n')}
+- Fill "story_views": one object per story above. "viewers" — who has looked at it since then: characters who really would, including the ones who would never admit it. ${own.some(s => s.friends) ? 'A CLOSE FRIENDS ONLY story is visible only to people genuinely close to the user; nobody else knows it exists. ' : ''}Do not list those who have already seen it.
+- "note" is optional and rare: 2-4 words IN ${L.NAME} about HOW they watched, e.g. watched it three times, opened it at 3 a.m. Never write there that they replied.
+- "replies": 0-2 private messages TO the user about that exact story, each true to the character. They land in the user's DMs. Usually one is enough, often none. Whoever has already answered a story does not answer it again.${own.some(s => s.tagged) ? `
+- Whoever is tagged in a story got a notification and has certainly seen it: list them in "viewers", and they are the most likely to answer.` : ''}` : '';
+        return `
+STORIES (like Instagram stories; they disappear after 24 in-story hours):
+- "stories": 0 to 3 objects. A story is a glimpse of this very moment: a detail, a joke, a complaint. It is shorter and more careless than a post, up to 15 words, and has no replies.
+- Only people who would really post one. An empty array is a perfectly good answer.
+- A story never retells a post from this batch or anything listed as already posted. It obeys all the consistency rules above.
+- "close_friends": true — only for something the character would show to a few people, and only if the user is one of them.
+- "mentions_user": true — the character tags the user in the story; the user gets a notification and can repost it. Only when the story is about the user or something they did together. Rare: at most one per batch, usually none.
+${photo}${ownPart}
+`;
+    },
+
+    /**
+     * Голосовые и реакции на сообщения — для лички и беседы.
+     * @param {string[]} reactions какие реакции есть
+     */
+    messageExtrasBlock(reactions, group = false) {
+        const L = rp();
+        const c = L.chat;
+        const list = reactions.join(' ');
+        return `
+
+VOICE MESSAGES (optional):
+- A message can be a voice message: ${group ? `{ "sender_handle": "@handle", "text": "...", "voice": true }` : `{ "text": "...", "voice": true }`}. "text" is then the exact transcript of what is SAID ALOUD, in ${L.NAME}: looser than typing, with false starts and filler words, no emoji.
+- Only inside a voice message, sounds and pauses go between asterisks, in ${L.NAME}: a sigh, a pause, a laugh, noise in the background. One or two, where they belong.
+- Send one only when this character would rather talk than type: hands busy, too much to say, strong feelings. Most replies have none. It never carries a photo, sticker, money or music.
+- "${c.voice('').trim()}" in the history marks a voice message. You HEARD it, tone and sounds included.
+
+REACTIONS (optional):
+- ${group ? `Participants can put an emoji on the user's last message: top-level "reactions": [{ "sender_handle": "@handle", "emoji": "${reactions[2]}" }].` : `You can put an emoji on the user's last message: top-level "reaction": "${reactions[0]}".`} Allowed: ${list}
+- Do it the way this character would: some do it often, some never. It goes with a reply or, when there is nothing to add, instead of one: then "messages" is [].
+- "${c.reactions('…')}" after a message in the history shows who reacted to it. Know it, do not comment on every reaction, and never write this bracket yourself.`;
     },
 
     /**
@@ -432,7 +504,7 @@ Two things are required of you:
      * @param {string|null} userPostText — if user posted a text, otherwise null
      * @param {string} imageInstruction — блок про фото, см. imageInstructionBlock()
      */
-    generateFeed(profilesInfo, chatContext, userPostText = null, userHandle = '@user', recentDMsContext = '', recentPostsContext = '', hasUserImage = false, imageInstruction = '', { music = null, poll = null } = {}) {
+    generateFeed(profilesInfo, chatContext, userPostText = null, userHandle = '@user', recentDMsContext = '', recentPostsContext = '', hasUserImage = false, imageInstruction = '', { music = null, poll = null, stories = null } = {}) {
         const L = rp();
         const musicNote = music
             ? `\nThe user attached MUSIC to this post: ${music.playlistName ? `playlist ${JSON.stringify(music.playlistName)} — ` : ''}${JSON.stringify(music.tracks)}. It is already shown under the post as a playable card. Have some replies react to these actual songs or artists. Do NOT list the tracks in the user's "text" and do NOT attach a music tag of your own for these same tracks.`
@@ -518,7 +590,7 @@ ${recentDMsContext ? `RECENT DM HISTORY (Current private conversations):\n${rece
 -> Entries marked GROUP CHAT are group conversations with a name and a member list. To write into one, set "group_handle" to its group_handle AND "author_handle" to the specific member who is speaking. Address the group by its name and stay on whatever the group is actually about.
 -> A "dm" WITHOUT a "group_handle" is a one-on-one private chat between "author_handle" and ${userHandle} — nobody else can see it or speak in it. Write it as that character talking TO ${userHandle} directly. Characters gossiping with EACH OTHER does not belong here: put that in a group chat, or in the replies under a post. A one-on-one "dm" whose text is aimed at a third person, or which contains lines from more than one speaker, is a FAILURE.
 -> NEVER write the speaker's name or handle inside "text" — the app renders the sender itself. Text starting with something like "[@someone]:" is a FAILURE.` : `-> If someone has an urgent secret reaction to the events, you may generate a "dm". Otherwise return null. A "dm" without a "group_handle" is a private one-on-one message written TO ${userHandle} — not two characters talking to each other.`}
-
+${stories ? this.storiesBlock(stories) : ''}
 STRICT JSON FORMAT:
 {
     "elapsed_minutes": number — how much IN-STORY time the CHAT ITSELF has moved since the previous batch. This REPORTS what the RP already shows; it does NOT give you permission to invent a time skip. If the scene is still going, it is 15-60. Only use hours or days when the chat itself clearly jumped ahead. When in doubt, use 30.
@@ -546,7 +618,13 @@ STRICT JSON FORMAT:
         "author_handle": "@handle",
         "group_handle": "@group_xxxx or omit",
         "text": "A private message IN ${L.NAME}. Must make sense in the context of recent DMs. Or null if no DM."
-    }
+    }${stories ? `,
+    "stories": [
+        { "author_handle": "@handle", "text": "Short line IN ${L.NAME}", ${stories.canDraw ? '"image_prompt": "English photo description, or omit", ' : ''}"close_friends": false, "mentions_user": false, "time": ${L.timeExamples} }
+    ]` : ''}${stories?.own?.length ? `,
+    "story_views": [
+        { "story": 1, "viewers": [{ "handle": "@handle", "note": "" }], "replies": [{ "author_handle": "@handle", "text": "Private message IN ${L.NAME}" }]${stories.own.some(s => s.photoNote) ? ', "caption": "what the attached photo of this story shows, one short sentence"' : ''} }
+    ]` : ''}
 }
 
 INSTRUCTIONS:
@@ -737,7 +815,7 @@ ${feedContext ? `
 THE PUBLIC FEED RIGHT NOW (you follow this person and you HAVE seen these posts):
 ${feedContext}
 
--> Lines marked ">>> PLAYER'S POST" were posted by the person you are texting. You saw them.
+-> Lines marked ">>> PLAYER'S POST" or ">>> PLAYER'S STORY" were posted by the person you are texting. You saw them. A close friends story you saw only if you are genuinely close; otherwise you do not know about it.
 -> React to them naturally when relevant: tease, agree, argue, ask about it, reference it in passing.
 -> NEVER ask about something they already said in a post as if you had not seen it.
 ` : ''}
@@ -806,7 +884,7 @@ ${feedContext ? `
 THE PUBLIC FEED RIGHT NOW (everyone in this group follows it and HAS seen these posts):
 ${feedContext}
 
--> Lines marked ">>> PLAYER'S POST" were posted by the user. Everyone here saw them.
+-> Lines marked ">>> PLAYER'S POST" or ">>> PLAYER'S STORY" were posted by the user. Everyone here saw them. A close friends story was seen only by those genuinely close; the rest do not know about it.
 -> React to them naturally when relevant: tease, agree, argue, bring it up in the group.
 -> NEVER ask about something the user already said in a post as if nobody had seen it.
 ` : ''}

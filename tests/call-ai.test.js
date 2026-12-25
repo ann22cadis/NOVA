@@ -73,11 +73,11 @@ test('профиль: без API, с неизвестным API и без мод
     const restore = quiet();
     try {
         Object.assign(ctx, profileCtx({ sendRequest: async () => 'x' }, { api: '' }));
-        await assert.rejects(() => callAI('q'), /не выбран API/);
+        await assert.rejects(() => callAI('q'), /е выбран API/);
         Object.assign(ctx, profileCtx({ sendRequest: async () => 'x' }, { api: 'левый' }));
         await assert.rejects(() => callAI('q'), /Неизвестный тип API/);
         Object.assign(ctx, profileCtx({ sendRequest: async () => 'x' }, { model: '' }));
-        await assert.rejects(() => callAI('q'), /не сохранена модель/);
+        await assert.rejects(() => callAI('q'), /е сохранена модель/);
     } finally { restore(); }
 });
 test('профиль: без модели берёт текущую модель источника', async () => {

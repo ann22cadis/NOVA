@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildActiveProfiles } from '../lib/profiles.js';
+import { buildActiveProfiles, findNpcByHandle, findQuietAcquaintances } from '../lib/profiles.js';
 
 const base = () => ({
     personaAvatarId: 'me.png', activePersona: { id: 'p1' }, disabledGroupChars: new Set(),
@@ -58,4 +58,17 @@ test('buildActiveProfiles: Default выключена, пользователь�
         { active: false, chatIds: null, npcs: [npc('@off')] },
     ];
     assert.deepEqual(buildActiveProfiles(st(), s).filter(p => p.type === 'npc').map(p => p.handle), ['@global', '@here']);
+});
+
+test('знакомый из ролевой узнаётся и выключенным, но только в своём чате', () => {
+    const npc = { name: 'Кид', chatName: 'Неизвестный', handle: '@kid', active: false };
+    const folders = [{ active: true, chatIds: ['chat1'], npcs: [npc, { name: 'Фон', handle: '@bg', active: false }] }];
+    assert.deepEqual(findQuietAcquaintances(folders, [], 'chat1').map(p => p.handle), ['@kid']);
+    assert.deepEqual(findQuietAcquaintances(folders, [{ handle: '@kid' }], 'chat1'), []);
+    assert.deepEqual(findQuietAcquaintances(folders, [], 'chat2'), []);
+});
+test('findNpcByHandle: копия из папки этого чата важнее', () => {
+    const folders = [{ chatIds: ['x'], npcs: [{ handle: '@Kid', n: 1 }] }, { chatIds: ['chat1'], npcs: [{ handle: '@kid', n: 2 }] }];
+    assert.equal(findNpcByHandle(folders, 'kid', 'chat1').n, 2);
+    assert.equal(findNpcByHandle(folders, '@none', 'chat1'), null);
 });

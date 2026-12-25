@@ -131,6 +131,11 @@
                         <span class="nova-row-main"><span class="nova-row-title">Язык и тема</span><span class="nova-row-sub" id="nova-sum-look"></span></span>
                         <i class="fa-solid fa-chevron-right nova-row-go"></i>
                     </button>
+                    <button class="nova-row" type="button" data-settings-page="reactions">
+                        <span class="nova-row-ico"><i class="fa-solid fa-face-smile"></i></span>
+                        <span class="nova-row-main"><span class="nova-row-title">Реакции</span><span class="nova-row-sub" id="nova-sum-reactions"></span></span>
+                        <i class="fa-solid fa-chevron-right nova-row-go"></i>
+                    </button>
                     <button class="nova-row" type="button" data-settings-page="storage">
                         <span class="nova-row-ico"><i class="fa-solid fa-database"></i></span>
                         <span class="nova-row-main"><span class="nova-row-title">Хранилище</span><span class="nova-row-sub">Уборка картинок и аватарок</span></span>
@@ -211,6 +216,12 @@
                         <select class="nova-choice-source" id="nova-theme"><option value="dark">Тёмная</option><option value="light">Светлая</option></select>
                         <div class="nova-choice seg" data-choice="nova-theme" role="radiogroup"></div>
                     </div>
+                </div>
+                <div class="nova-set-page" data-page="reactions">
+                    <h2>Двойной тап по сообщению</h2>
+                    <div id="nova-quick-reaction" role="radiogroup" aria-label="Двойной тап по сообщению"></div>
+                    <h2>Стиль смайликов</h2>
+                    <div id="nova-emoji-styles" role="radiogroup" aria-label="Стиль смайликов"></div>
                 </div>
                 <div class="nova-set-page" data-page="storage">
                     <button class="nova-row" type="button" id="nova-image-cleanup-btn">
@@ -531,7 +542,7 @@
                 </div>
                 <div id="nova-single-dm-avatar-container"></div>
                 <input type="file" id="nova-group-avatar-input" accept="image/*" style="display: none;">
-                <div style="display: flex; flex-direction: column; flex: 1; min-width: 0; overflow: hidden;">
+                <div id="nova-single-dm-person" style="display: flex; flex-direction: column; flex: 1; min-width: 0; overflow: hidden;">
                     <h2 id="nova-single-dm-name" class="nova-truncate" style="margin: 0; font-size: 18px; line-height: 1.2;"></h2>
                     <div id="nova-single-dm-handle" class="nova-truncate" style="font-size: 13px; color: var(--nova-text-muted);"></div>
                 </div>
@@ -556,6 +567,7 @@
                         <button type="button" class="nova-image-remove" title="Убрать изображение"><i class="fa-solid fa-xmark"></i></button>
                     </div>
                     <div style="display: flex; gap: 10px; align-items: center;">
+                        <button type="button" id="nova-dm-voice-cancel" class="nova-icon-btn" title="Отмена" aria-label="Отмена"><i class="fa-solid fa-xmark"></i></button>
                         <div class="nova-dm-plus-wrap" style="position: relative; flex-shrink: 0;">
                             <button type="button" id="nova-dm-plus" class="nova-icon-btn" title="Прикрепить" style="width: 40px; height: 40px;"><i class="fa-solid fa-plus"></i></button>
                             <div id="nova-dm-plus-menu" class="nova-dm-plus-menu">
@@ -703,7 +715,8 @@
                 <div style="padding: 12px 16px; position: relative;">
                     <div id="nova-public-profile-avatar"></div>
                     
-                    <div style="display: flex; justify-content: flex-end; height: 36px;">
+                    <div style="display: flex; justify-content: flex-end; gap: 8px; height: 36px;">
+                        <button type="button" class="nova-pill" id="nova-public-profile-edit">Изменить</button>
                         <button type="button" class="nova-pill" id="nova-public-profile-message">Написать</button>
                     </div>
                     

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scanSms, parseSmsLine, formatSmsLine, convertSmsTags, reconcileSms, removeHiddenLines, withoutMirrored, routeSms } from '../lib/chat-sms.js';
+import { describeTalk, scanSms, parseSmsLine, formatSmsLine, convertSmsTags, reconcileSms, removeHiddenLines, withoutMirrored, routeSms } from '../lib/chat-sms.js';
 import { collectUnsyncedEvents } from '../lib/events.js';
 
 const env = { userNames: ['Энн', '@ann'], profiles: [{ name: 'Trafalgar D. W. Law', handle: '@Heart' }, { name: 'Кид', handle: '@kid' }] };
@@ -128,4 +128,35 @@ test('память: уже лежащее в чате не уходит в пе�
     assert.deepEqual(collectUnsyncedEvents([], [{ messages: [messages[1]] }], 'isLastInserted').threads, []);
     assert.deepEqual(collectUnsyncedEvents([], [{ messages: [{ text: 'ещё пишется в чат', toChat: 1 }] }], 'isLastInserted').threads, []);
     assert.equal(withoutMirrored(msg('1', 'Он пишет.\n[SMS Law → Энн] Раз\n[SMS Кид → Энн] Другое'), messages), 'Он пишет.\n[SMS Кид → Энн] Другое');
+});
+
+test('describeTalk: переписка NPC — разные написания имени сходятся в одну', () => {
+    const list = [{ from: 'Кид', to: 'Киллер' }, { from: 'Киллер', to: 'Юстасс Кид' }];
+    const [a, b] = list.map(s => describeTalk(s, list, {}));
+    assert.equal(a.key, b.key);
+    assert.equal(a.speaker, 'Юстасс Кид');
+    assert.equal(a.room, false);
+    assert.notEqual(a.right, b.right);
+});
+test('describeTalk: герой карточки справа, имя и аватар из профиля', () => {
+    const profiles = [{ type: 'char', name: 'Law', chatName: 'Трафальгар Ло', handle: '@law', avatar: 'a.png' }];
+    const list = [{ from: 'Ло', to: 'Кенджи' }, { from: 'Кенджи', to: 'Трафальгар Ло' }];
+    const [a, b] = list.map(s => describeTalk(s, list, { profiles }));
+    assert.equal(a.key, b.key);
+    assert.deepEqual([a.right, b.right, a.speaker], [true, false, 'Трафальгар Ло']);
+    assert.equal(a.people[1].avatar, 'a.png');
+});
+test('describeTalk: беседа без игрока — одна карточка и по названию, и по списку', () => {
+    const named = [{ from: 'Кид', to: 'Пираты' }, { from: 'Киллер', to: 'Пираты' }];
+    assert.deepEqual(named.map(s => describeTalk(s, named, {}).key), ['talk:пираты', 'talk:пираты']);
+    const listed = [{ from: 'Кид', to: 'Киллер, Хит' }, { from: 'Хит', to: 'Кид и Киллер' }];
+    const [a, b] = listed.map(s => describeTalk(s, listed, {}));
+    assert.equal(a.key, b.key);
+    assert.equal(a.room, true);
+});
+test('describeTalk: двое пишут одному и тот отвечает — это не беседа', () => {
+    const list = [{ from: 'Кид', to: 'Хит' }, { from: 'Киллер', to: 'Хит' }, { from: 'Хит', to: 'Кид' }];
+    const keys = list.map(s => describeTalk(s, list, {}).key);
+    assert.equal(keys[0], keys[2]);
+    assert.notEqual(keys[0], keys[1]);
 });
